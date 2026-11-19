@@ -41,6 +41,7 @@ import { resolveAdmissionKey, resolveAdmissionLimit } from "./rigel-v2-backgroun
  */
 export function createBackgroundQueue(config) {
   const counts = new Map()
+  const limits = new Map()
   const queues = new Map()
 
   function keyFor(model) {
@@ -59,6 +60,7 @@ export function createBackgroundQueue(config) {
   function enqueue(model, taskId) {
     const key = keyFor(model)
     const limit = limitFor(model)
+    limits.set(key, limit)
     if (limit === Infinity) {
       return { admitted: true, queued: false, key, limit }
     }
@@ -74,13 +76,34 @@ export function createBackgroundQueue(config) {
   }
 
   /**
-   * Free a slot for `key`. V1 order: hand the slot to the next unsettled waiter
-   * (the counter stays the same, so the concurrency stays saturated), otherwise
-   * decrement the counter. Settled waiters left by `cancelWaiter` are discarded
-   * on the way. Returns the granted waiter, if any, and the current count.
+   * Count a holder that is already running (restored after a restart) against
+   * its bucket. It never queues the task, even when restored holders exceed the
+   * configured limit. Infinity keeps no counter. Returns the current key and
+   * limit so restored records can replace stale bucket metadata.
+   */
+  function adopt(model, taskId) {
+    const key = keyFor(model)
+    const limit = limitFor(model)
+    limits.set(key, limit)
+    if (limit !== Infinity) {
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return { key, limit }
+  }
+
+  /**
+   * Free a slot for `key`. Hand a slot to a waiter only when the resulting count
+   * is below the remembered bucket limit. This is the V1 hand-off behavior for
+   * buckets that were not restored over limit. Settled waiters are discarded.
    */
   function release(key) {
     const queue = queues.get(key)
+    const current = counts.get(key) ?? 0
+    const limit = limits.get(key) ?? Infinity
+    if (current - 1 >= limit) {
+      counts.set(key, current - 1)
+      return { granted: null, count: current - 1 }
+    }
     while (queue && queue.length > 0) {
       const next = queue.shift()
       if (!next) continue
@@ -90,7 +113,6 @@ export function createBackgroundQueue(config) {
       }
     }
     if (queue) queues.delete(key)
-    const current = counts.get(key) ?? 0
     if (current > 0) {
       counts.set(key, current - 1)
     }
@@ -174,11 +196,13 @@ export function createBackgroundQueue(config) {
 
   function clear() {
     counts.clear()
+    limits.clear()
     queues.clear()
   }
 
   return {
     enqueue,
+    adopt,
     release,
     dequeue,
     drain,
