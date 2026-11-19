@@ -21,6 +21,16 @@
  * reconciles them at setup so a restart does not lose the queue or the wakes and
  * does not duplicate a started child.
  *
+ * A restart is the common way a child's terminal event is LOST: the host unloads
+ * the plugin and the child finishes while nothing is listening. `restore` therefore
+ * classifies every restored child through the injected `probeChild` seam BEFORE it
+ * counts a slot: a child that is gone is finalized once (no slot, one parent
+ * wake), a live child is adopted, and an unclassifiable child is adopted
+ * fail-closed and re-probed when its bucket comes under admission pressure. Every
+ * holder is probed and adopted before any queued descriptor is re-admitted, so one
+ * parent's queued sibling can never start ahead of another parent's running
+ * children.
+ *
  * The parent-wake handoff stays a non-blocking FIFO pump and there is no
  * `setInterval` / `setTimeout`: the only wake-up source is an event or a tool
  * result.
@@ -189,6 +199,12 @@ function currentModelOf(record) {
  *                  child session exists (before the prompt) so the binding is
  *                  race-free. Called for the first admitted descriptor and for
  *                  every descriptor promoted from the queue.
+ *  - `probeChild`  `async (task) => { kind: "live" } | { kind: "ended", status, cause? }
+ *                  | { kind: "unknown" }`. Classifies a RESTORED child, whose
+ *                  terminal event was lost with the previous process. A missing,
+ *                  throwing, or unrecognized answer is `unknown` (fail closed:
+ *                  adopt and keep the slot). The runtime wires the real session
+ *                  status + transcript read.
  *  - `runHandoff`  `async ({ sessionID, status, child }) => void`.
  *  - `abortChild`  `(sessionID) => void | Promise<void>` for a running cancel.
  *  - `onError`     `(error, { sessionID, phase }) => void` reporter.
@@ -205,6 +221,7 @@ export function createBackgroundManager({
   config,
   startChild,
   runHandoff,
+  probeChild,
   abortChild,
   readStoppedError,
   resolveFallbackChain,
@@ -240,6 +257,9 @@ export function createBackgroundManager({
     return entry.chain
   }
   function writeState(parentSessionID) {
+    // A disposed instance must never persist: a late `bindSession` would
+    // overwrite the durable state the NEXT instance may already have restored.
+    if (disposed) return Promise.resolve()
     const entry = opEntry(parentSessionID)
     const generation = ++entry.generation
     const snapshot = { tasks: snapshotTasks(parentSessionID), wakes: snapshotWakes(parentSessionID), parentDirectory: directoryFor(parentSessionID) }
@@ -249,6 +269,7 @@ export function createBackgroundManager({
     })
   }
   function clearState(parentSessionID) {
+    if (disposed) return Promise.resolve()
     const entry = opEntry(parentSessionID)
     entry.clearedAt = entry.generation
     return enqueueOp(parentSessionID, () => store.clear(parentSessionID))
@@ -266,6 +287,15 @@ export function createBackgroundManager({
   const parentDirectories = new Map()
   const queue = createBackgroundQueue(config)
   let disposed = false
+  // The in-flight reconciliation, so concurrent `restore()` calls share one pass
+  // instead of adopting the same durable holder twice.
+  let restoreInFlight = null
+  // Buckets whose `unknown` holders are being re-probed right now.
+  const reconciling = new Set()
+  // Task ids this instance already finalized. A durable snapshot that still
+  // listed the child as running (the write had not landed yet) must never
+  // resurrect it and wake its parent a second time.
+  const finalizedTaskIds = new Set()
   // During `restore`, snapshot writes must wait until every parent's state is in
   // memory, or an early promoted start would persist a half-restored snapshot.
   let restoring = false
@@ -453,19 +483,27 @@ export function createBackgroundManager({
     })()
   }
 
+  /**
+   * Give up `record`'s slot. The queue keeps the counter when it hands the slot
+   * to a waiter, so a grant that cannot be started (a stale waiter, or a record
+   * that is no longer tracked/queued) MUST be passed on instead of silently
+   * dropped, or the bucket would stay counted forever. Each pass settles the
+   * granted waiter, so the loop always terminates.
+   */
   function releaseSlot(record) {
     if (!record.slotHeld) return null
     record.slotHeld = false
-    const result = queue.release(record.key)
-    const grantedTaskId = result?.granted?.taskId
-    if (grantedTaskId) {
-      const next = tasks.get(grantedTaskId)
+    let result = queue.release(record.key)
+    while (result?.granted?.taskId) {
+      const next = tasks.get(result.granted.taskId)
       if (next && next.status === "queued") {
         next.status = "starting"
         next.slotHeld = true
         persist(next.parentSessionID)
         launch(next).catch(() => {})
+        return result
       }
+      result = queue.release(record.key)
     }
     return result
   }
@@ -475,6 +513,71 @@ export function createBackgroundManager({
     if (record.slotHeld) return releaseSlot(record)
     queue.cancelWaiter(record.key, record.taskId)
     return null
+  }
+
+  /**
+   * Classify a RESTORED child through the injected probe. A missing probe, an
+   * unrecognized answer, or a throwing probe is `unknown`: fail closed, keep the
+   * slot, and leave the record re-probeable under admission pressure.
+   */
+  async function probeRestored(record) {
+    if (typeof probeChild !== "function") return { kind: "unknown" }
+    try {
+      const outcome = await probeChild(record)
+      if (outcome?.kind === "live" || outcome?.kind === "ended" || outcome?.kind === "unknown") return outcome
+      return { kind: "unknown" }
+    } catch (error) {
+      report(error, { sessionID: record.sessionID, phase: "probe" })
+      return { kind: "unknown" }
+    }
+  }
+
+  /**
+   * Ask for a re-probe of `key`'s unverified holders because a request had to be
+   * queued. Event-driven only: admission pressure is the trigger, so there is no
+   * timer and no poller.
+   */
+  function scheduleReconcile(key) {
+    if (disposed || typeof probeChild !== "function") return
+    if (reconciling.has(key)) return
+    if (queue.getQueueLength(key) === 0) return
+    Promise.resolve()
+      .then(() => reconcileBucket(key))
+      .catch((error) => report(error, { phase: "reconcile" }))
+  }
+
+  /**
+   * Re-probe the `unknown` holders of a full bucket and finalize the ones the
+   * probe can now classify as gone. This is the second chance for a child whose
+   * session status was unavailable at restore time: once it is confirmed ended
+   * its slot moves to the waiter that needs it, once. A holder that is still
+   * `live`, or still undecidable, keeps its slot.
+   */
+  async function reconcileBucket(key) {
+    if (disposed || reconciling.has(key)) return 0
+    if (typeof probeChild !== "function") return 0
+    if (queue.getQueueLength(key) === 0) return 0
+    reconciling.add(key)
+    try {
+      let finalized = 0
+      const holders = [...tasks.values()].filter((record) => (
+        record.slotHeld === true && record.key === key && record.probeState === "unknown"
+      ))
+      for (const record of holders) {
+        if (disposed || queue.getQueueLength(key) === 0) break
+        if (tasks.get(record.taskId) !== record) continue
+        const outcome = await probeRestored(record)
+        if (outcome.kind === "ended") {
+          completeRecord(record, outcome.status ?? "failed", outcome.cause, { marker: !restoring })
+          finalized += 1
+        } else {
+          record.probeState = outcome.kind
+        }
+      }
+      return finalized
+    } finally {
+      reconciling.delete(key)
+    }
   }
 
   const pump = createHandoffPump({
@@ -557,10 +660,36 @@ export function createBackgroundManager({
     tasks.set(taskId, record)
     persist(parentSessionID)
     if (!decision.admitted) {
+      // The bucket is full: give its unverified restored holders one more
+      // chance to prove they are gone before this request waits.
+      scheduleReconcile(decision.key)
       return { admitted: false, queued: true, taskId, key: decision.key, limit: decision.limit }
     }
     const ready = launch(record)
     return { admitted: true, queued: false, taskId, key: decision.key, limit: decision.limit, ready }
+  }
+
+  /**
+   * Finalize a tracked child: mark it completed, detach it from the queue,
+   * remember its terminal status/cause, and queue exactly ONE parent wake.
+   * `marker: false` is for `restore`, so completing a restored child never
+   * materializes a continuation marker for a parent of another project.
+   */
+  function completeRecord(record, status, cause, { marker = true } = {}) {
+    if (!record) return false
+    record.status = "completed"
+    detachFromQueue(record)
+    record.pendingWake = true
+    record.resultStatus = status
+    record.resultCause = cause
+    pump.enqueue({
+      sessionID: record.sessionID,
+      taskId: record.taskId,
+      status,
+      child: { parentSessionID: record.parentSessionID, agent: record.agent, ...(cause ? { error: cause } : {}) },
+    })
+    persist(record.parentSessionID, { marker })
+    return true
   }
 
   /**
@@ -572,19 +701,7 @@ export function createBackgroundManager({
     const taskId = bySession.get(sessionID)
     const record = taskId ? tasks.get(taskId) : undefined
     if (!record) return false
-    record.status = "completed"
-    detachFromQueue(record)
-    record.pendingWake = true
-    record.resultStatus = status
-    record.resultCause = cause
-    pump.enqueue({
-      sessionID,
-      taskId,
-      status,
-      child: { parentSessionID: record.parentSessionID, agent: record.agent, ...(cause ? { error: cause } : {}) },
-    })
-    persist(record.parentSessionID)
-    return true
+    return completeRecord(record, status, cause)
   }
 
   /**
@@ -937,22 +1054,41 @@ export function createBackgroundManager({
     }
     tasks.set(taskId, record)
     if (decision.admitted) launch(record).catch(() => {})
+    if (decision.queued) scheduleReconcile(decision.key)
     return { admitted: decision.admitted, queued: decision.queued, taskId, key: decision.key, limit: decision.limit }
   }
 
   /**
-   * Reconcile durable state written by a previous process:
-   *  - queued descriptors are re-admitted (they never started, so starting them
-   *    is exactly-once);
-   *  - running children are re-tracked WITHOUT re-creating them;
-   *  - an interrupted `starting` descriptor is bound to the already-created child
-   *    when `findStartedChild` can identify it (by task id nonce), else it is
-   *    re-admitted once;
-   *  - undelivered wakes are re-enqueued.
-   * Returns a summary for the caller/tests.
+   * Reconcile durable state written by a previous process.
+   *
+   * Two passes, on purpose. Pass 1 probes and adopts EVERY running child (and
+   * every `starting` descriptor whose already-created child `findStartedChild`
+   * can identify) across ALL parents; pass 2 only then re-admits the queued
+   * descriptors and the unidentifiable `starting` ones. One pass would let a
+   * queued sibling of the first parent start before the second parent's running
+   * children were counted, which is how a restart could exceed the limit.
+   *
+   * A restored child that the probe classifies as gone is finalized once, with
+   * no slot and one parent wake (`marker: false`, so loading one project never
+   * materializes another project's marker). A live child keeps its slot. An
+   * unclassifiable child is adopted fail-closed and re-probed later when its
+   * bucket comes under admission pressure.
+   *
+   * Idempotent (an already tracked `taskId` is skipped) and single-flight
+   * (concurrent callers share one reconciliation). Returns a summary.
    */
-  async function restore({ findStartedChild } = {}) {
-    const summary = { parents: 0, queued: 0, starting: 0, running: 0, bound: 0, wakes: 0 }
+  async function restore(options = {}) {
+    if (restoreInFlight) return restoreInFlight
+    const reconciliation = runRestore(options).finally(() => {
+      restoreInFlight = null
+    })
+    restoreInFlight = reconciliation
+    return reconciliation
+  }
+
+  async function runRestore({ findStartedChild } = {}) {
+    const summary = { parents: 0, queued: 0, starting: 0, running: 0, bound: 0, wakes: 0, terminal: 0 }
+    const loaded = []
     // A promoted start must not be persisted while another parent's restoration
     // is still in progress (persist rewrites the whole per-parent snapshot).
     restoring = true
@@ -972,51 +1108,40 @@ export function createBackgroundManager({
         const storedDirectory = typeof state.parentDirectory === "string" && state.parentDirectory.length > 0 ? state.parentDirectory : undefined
         const resolvedDirectory = storedDirectory ?? await resolveUnknownParentDirectory(parentSessionID)
         setParentDirectory(parentSessionID, resolvedDirectory)
-        for (const task of state.tasks) {
-          if (task.status === "running" && typeof task.sessionID === "string") {
-            const record = recordFromState(task, parentSessionID, parentDirectories.get(parentSessionID))
-            record.status = "running"
-            record.slotHeld = true
-            record.sessionID = task.sessionID
-            tasks.set(record.taskId, record)
-            bySession.set(task.sessionID, record.taskId)
-            queue.enqueue(record.modelKey, record.taskId)
-            summary.running += 1
+        const entry = { parentSessionID, state, bound: new Map() }
+        loaded.push(entry)
+        // Pass 1: count every live holder before any queued work competes.
+        for (const task of state.tasks ?? []) {
+          if (!isRestorableTask(task) || tasks.has(task.taskId) || finalizedTaskIds.has(task.taskId)) continue
+          if (task.status === "running" && typeof task.sessionID === "string" && task.sessionID.length > 0) {
+            await adoptRestoredHolder(entry, task, task.sessionID, summary)
           } else if (task.status === "starting") {
             const found = typeof findStartedChild === "function" ? await findStartedChild(task) : undefined
-            if (found && typeof found.sessionID === "string") {
-              const record = recordFromState(task, parentSessionID, parentDirectories.get(parentSessionID))
-              record.status = "running"
-              record.slotHeld = true
-              record.sessionID = found.sessionID
-              tasks.set(record.taskId, record)
-              bySession.set(found.sessionID, record.taskId)
-              queue.enqueue(record.modelKey, record.taskId)
-              summary.bound += 1
-            } else {
-              requeue(recordFromState(task, parentSessionID, parentDirectories.get(parentSessionID)))
-              summary.starting += 1
-            }
-          } else if (task.status === "queued") {
-            requeue(recordFromState(task, parentSessionID, parentDirectories.get(parentSessionID)))
-            summary.queued += 1
+            const foundSessionID = typeof found?.sessionID === "string" && found.sessionID.length > 0 ? found.sessionID : undefined
+            entry.bound.set(task.taskId, foundSessionID)
+            if (foundSessionID) await adoptRestoredHolder(entry, task, foundSessionID, summary, "bound")
           }
         }
-        for (const wake of state.wakes) {
-          const taskId = typeof wake.taskId === "string" ? wake.taskId : (typeof wake.sessionID === "string" ? bySession.get(wake.sessionID) : undefined)
-          const record = taskId ? tasks.get(taskId) : undefined
-          if (!record || !record.sessionID || pump.has(record.sessionID)) continue
-          record.pendingWake = true
-          record.resultStatus = record.resultStatus ?? wake.status ?? "succeeded"
-          if (record.resultCause === undefined && typeof wake.cause === "string") record.resultCause = wake.cause
-          pump.enqueue({ sessionID: record.sessionID, taskId: record.taskId, status: record.resultStatus, child: { parentSessionID: record.parentSessionID, agent: record.agent, ...(record.resultCause ? { error: record.resultCause } : {}) } })
-          summary.wakes += 1
+      }
+      // Pass 2: queued descriptors become real FIFO waiters / admitted starts.
+      for (const entry of loaded) {
+        for (const task of entry.state.tasks ?? []) {
+          if (!isRestorableTask(task) || tasks.has(task.taskId) || finalizedTaskIds.has(task.taskId)) continue
+          if (task.status === "queued") {
+            requeue(recordFromState(task, entry.parentSessionID, parentDirectories.get(entry.parentSessionID)))
+            summary.queued += 1
+          } else if (task.status === "starting") {
+            if (entry.bound.get(task.taskId)) continue
+            requeue(recordFromState(task, entry.parentSessionID, parentDirectories.get(entry.parentSessionID)))
+            summary.starting += 1
+          }
         }
+        enqueueRestoredWakes(entry, summary)
         // Materialize the marker only when this parent's own project IS this
         // plugin instance's directory. A foreign parent (or one whose project is
         // still unknown) materializes no marker here; the durable state is always
         // written.
-        persist(parentSessionID, { marker: isOwnProject(parentSessionID) })
+        persist(entry.parentSessionID, { marker: isOwnProject(entry.parentSessionID) })
       }
     } finally {
       restoring = false
@@ -1026,6 +1151,55 @@ export function createBackgroundManager({
       restoringParents.clear()
     }
     return summary
+  }
+
+  function isRestorableTask(task) {
+    return Boolean(task) && typeof task.taskId === "string" && task.taskId.length > 0
+  }
+
+  /**
+   * Track a restored child that OWNS a live session, then decide what its slot
+   * means: gone -> finalize with one wake and no slot; live or unclassifiable ->
+   * adopt it into the bucket the CURRENT config resolves (never the stale
+   * snapshot key/limit).
+   */
+  async function adoptRestoredHolder(entry, task, sessionID, summary, kind) {
+    const record = recordFromState(task, entry.parentSessionID, parentDirectories.get(entry.parentSessionID))
+    record.status = "running"
+    record.sessionID = sessionID
+    tasks.set(record.taskId, record)
+    bySession.set(sessionID, record.taskId)
+    const outcome = await probeRestored(record)
+    if (outcome.kind === "ended") {
+      // D2: finalize, never requeue a running record. `slotHeld` stays false, so
+      // the bookkeeping below cannot leak a slot the child never used.
+      record.slotHeld = false
+      completeRecord(record, outcome.status ?? "failed", outcome.cause, { marker: false })
+      finalizedTaskIds.add(record.taskId)
+      summary.terminal += 1
+    } else {
+      const adopted = queue.adopt(record.modelKey, record.taskId)
+      record.key = adopted.key
+      record.limit = adopted.limit
+      record.slotHeld = true
+      record.probeState = outcome.kind
+      summary.running += 1
+    }
+    if (kind === "bound") summary.bound += 1
+  }
+
+  /** Re-enqueue every restored undelivered wake that is not already waiting. */
+  function enqueueRestoredWakes(entry, summary) {
+    for (const wake of entry.state.wakes ?? []) {
+      const taskId = typeof wake.taskId === "string" ? wake.taskId : (typeof wake.sessionID === "string" ? bySession.get(wake.sessionID) : undefined)
+      const record = taskId ? tasks.get(taskId) : undefined
+      if (!record || !record.sessionID || pump.has(record.sessionID)) continue
+      record.pendingWake = true
+      record.resultStatus = record.resultStatus ?? wake.status ?? "succeeded"
+      if (record.resultCause === undefined && typeof wake.cause === "string") record.resultCause = wake.cause
+      pump.enqueue({ sessionID: record.sessionID, taskId: record.taskId, status: record.resultStatus, child: { parentSessionID: record.parentSessionID, agent: record.agent, ...(record.resultCause ? { error: record.resultCause } : {}) } })
+      summary.wakes += 1
+    }
   }
 
   function has(sessionID) {
