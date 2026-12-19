@@ -1363,6 +1363,11 @@ export default {
     // is the only effect; the manager schedules it behind a microtask, so the V2
     // event loop that observed a child completion never awaits a slow parent
     // prompt (the head-of-line block the inline `await` used to cause).
+    const abortChildSession = (sessionID) => {
+      if (typeof context?.session?.interrupt === "function") return context.session.interrupt({ sessionID })
+      if (typeof context?.session?.abort === "function") return context.session.abort({ sessionID })
+      return undefined
+    }
     const backgroundManager = createBackgroundManager({
       directory: location.directory,
       config: context?.config?.background_task,
@@ -1433,11 +1438,7 @@ export default {
         }
         throw new Error(`OpenCode V2 background child could not be created: ${diagnostics.join("; ")}`)
       },
-      abortChild: (sessionID) => {
-        if (typeof context?.session?.interrupt === "function") return context.session.interrupt({ sessionID })
-        if (typeof context?.session?.abort === "function") return context.session.abort({ sessionID })
-        return undefined
-      },
+      abortChild: abortChildSession,
       // Upstream a0b2e96c3: the manager's event-driven errored-idle check reads
       // the child transcript through the same V2 surface the rules injector uses.
       // An absent session context degrades to "no error" (never a false finalize).
@@ -1929,6 +1930,21 @@ export default {
           // surface. Tool execution receives only turn metadata, not a second
           // API client. Do not assume the V1 `context.client` shape.
           const clients = [context, context.client, toolContext?.client]
+          const signal = toolContext?.signal ?? toolContext?.abortSignal
+          if (signal?.aborted) throw new Error("Task interrupted")
+          const awaitReady = async (decision) => {
+            if (signal?.aborted) {
+              backgroundManager.cancel(decision.taskId)
+              throw new Error("Task interrupted")
+            }
+            const onAbort = () => { backgroundManager.cancel(decision.taskId) }
+            if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true })
+            try {
+              return await decision.ready
+            } finally {
+              signal?.removeEventListener?.("abort", onAbort)
+            }
+          }
           // Cancellation runs before any skill work or spawn: a queued cancel
           // withdraws the descriptor with ZERO session.create / session.prompt.
           if (input.cancel === true && typeof input.task_id === "string" && input.task_id.trim()) {
@@ -1955,7 +1971,7 @@ export default {
           const parentDirectory = isBackground ? await resolveCallingSessionDirectory(context, parentSessionID) : undefined
           if (input.task_id) {
             if (!isBackground) {
-              const resumed = await resumeDelegatedSessionFromClients({ clients, sessionID: input.task_id, prompt, background: false })
+              const resumed = await resumeDelegatedSessionFromClients({ clients, sessionID: input.task_id, prompt, background: false, signal, abortChild: abortChildSession })
               return taskResult(resumed)
             }
             const decision = backgroundManager.admit({
@@ -1972,7 +1988,7 @@ export default {
             if (!decision.admitted) {
               throw new Error(`A background task requires a parent session; none was available (${decision.reason ?? "unknown"}).`)
             }
-            const started = await decision.ready
+            const started = await awaitReady(decision)
             if (!started?.sessionID) {
               throw new Error("The background child was admitted but did not start.")
             }
@@ -1995,6 +2011,8 @@ export default {
               background: false,
               model: await resolveDelegationModel(category, agent),
               parentSessionID,
+              signal,
+              abortChild: abortChildSession,
               onChildSession: (sessionID, child) => {
                 childSessionIDs.add(sessionID)
                 if (category) {
@@ -2027,7 +2045,7 @@ export default {
           if (!decision.admitted) {
             throw new Error(`A background task requires a parent session; none was available (${decision.reason ?? "unknown"}).`)
           }
-          const started = await decision.ready
+          const started = await awaitReady(decision)
           if (!started?.sessionID) {
             throw new Error("The background child was admitted but did not start.")
           }

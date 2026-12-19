@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**Interrupting `rigel_task` now aborts the delegated child instead of leaving it running as an orphan.** The tool's abort signal reaches foreground delegation and the background readiness window; the child session is interrupted once and no fallback client starts a second child.
+
 **Restored background children are classified for liveness before they occupy a concurrency slot.** A child whose session is gone or stopped now ends once and wakes its parent, so a dead holder can no longer block a model bucket forever. A live or unclassifiable child keeps its slot.
 
 **Resumed delegated tasks no longer emit a synthetic `"resumed"` agent name.** The name leaked into tool-result metadata and made the host try to select an agent that does not exist, producing `Agent not found: "resumed"`. The `sessionID` alone identifies the resumed child.
