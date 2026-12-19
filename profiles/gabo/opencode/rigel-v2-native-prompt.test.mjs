@@ -22,6 +22,23 @@ test("context hook adds root roster to system and agent tuning to options", asyn
   expect(event.options).toMatchObject({ temperature: 0.1, maxTokens: 4096 })
 })
 
+test("context hook omits the raw thinking carrier for portable reasoning providers", async () => {
+  const hook = createNativeContextHook({
+    getDelegationRoster: async () => [],
+    getAgentRequestBody: () => ({ thinking: { type: "enabled", budgetTokens: 32000 } }),
+  })
+  const event = {
+    sessionID: "ses_portable_reasoning",
+    agent: "Sisyphus - ultraworker",
+    model: { providerID: "opencode-go", modelID: "deepseek-v4.1-flash" },
+    system: [],
+    messages: [{ role: "user", content: "work" }],
+    options: {},
+  }
+  await hook(event)
+  expect(event.options).toEqual({ reasoningEffort: "high" })
+})
+
 test("context hook reports roster availability and logs a failed roster read", async () => {
   const observed = []
   const hook = createNativeContextHook({
@@ -266,7 +283,7 @@ test("maps thinking budgets to Responses effort bands and adds nothing for disab
   expect(reasoningEffortFromThinking(undefined)).toBeUndefined()
 })
 
-test("translates legacy reasoningEffort, maxTokens, and the chat-only thinking field into a Chat provider payload", async () => {
+test("translates legacy reasoningEffort, maxTokens, and thinking into a Chat payload without a raw thinking carrier", async () => {
   const hook = createNativeRequestHook({
     getDelegationRoster: async () => [],
     getAgentRequestBody: () => ({ reasoningEffort: "medium", maxTokens: 8192, thinking: { type: "enabled", budgetTokens: 16000 } }),
@@ -281,11 +298,9 @@ test("translates legacy reasoningEffort, maxTokens, and the chat-only thinking f
     }),
   }
   await hook(input)
-  expect(await input.request.clone().json()).toMatchObject({
-    max_tokens: 8192,
-    reasoning_effort: "medium",
-    thinking: { type: "enabled", budgetTokens: 16000 },
-  })
+  const body = await input.request.clone().json()
+  expect(body).toMatchObject({ max_tokens: 8192, reasoning_effort: "medium" })
+  expect(body.thinking).toBeUndefined()
 })
 
 test("request-stage roster is never injected into a child session", async () => {

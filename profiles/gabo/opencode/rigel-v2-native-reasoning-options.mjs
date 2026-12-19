@@ -191,18 +191,26 @@ export function thinkingBudgetForLevel(level) {
 /** The V1 owner's Anthropic thinking budget for a raised turn (CLAUDE_THINKING_BUDGET_TOKENS). */
 export const THINK_MODE_THINKING_BUDGET = 32000
 
+const PORTABLE_REASONING_PROVIDERS = new Set(["opencode-go"])
+
+/** Providers whose Responses-facing route rejects the Anthropic `thinking` carrier. */
+export function usesPortableReasoningFace({ providerID } = {}) {
+  return typeof providerID === "string" && PORTABLE_REASONING_PROVIDERS.has(providerID.trim().toLowerCase())
+}
+
 /**
  * Resolve the per-turn V2 semantic options from an agent's request tuning plus the
  * current user message. V1 precedence: an explicit agent reasoning/variant wins;
  * otherwise the think keyword (skipping models that are already a high variant).
  *
- * The reasoning effect is emitted on BOTH portable carriers, matching the V1
- * chat.params owner: `reasoningEffort` (OpenAI protocols) and an Anthropic-style
- * `thinking` budget. Each adapter consumes its own key and ignores the other, so
- * one emission serves every model family.
+ * `reasoningEffort` is emitted for every model family. The Anthropic-style
+ * `thinking` budget is added only where it is consumed: providers whose gateway
+ * routes through a Responses-facing portable allowlist reject `thinking`, so they
+ * keep the effort carrier, which the host lowers to the wire key that face accepts.
  */
-export function buildReasoningOptions({ tuning, currentTurnText, modelID, thinkModeEnabled = true } = {}) {
+export function buildReasoningOptions({ tuning, currentTurnText, modelID, providerID, thinkModeEnabled = true } = {}) {
   const options = {}
+  const portableReasoning = usesPortableReasoningFace({ providerID })
   let explicitLevel
   let explicitBudget
   if (tuning && typeof tuning === "object" && !Array.isArray(tuning)) {
@@ -222,14 +230,16 @@ export function buildReasoningOptions({ tuning, currentTurnText, modelID, thinkM
   }
   if (explicitLevel !== undefined) {
     options.reasoningEffort = explicitLevel
-    const budget = explicitBudget ?? thinkingBudgetForLevel(explicitLevel)
-    if (budget !== undefined) options.thinking = { type: "enabled", budgetTokens: budget }
+    if (!portableReasoning) {
+      const budget = explicitBudget ?? thinkingBudgetForLevel(explicitLevel)
+      if (budget !== undefined) options.thinking = { type: "enabled", budgetTokens: budget }
+    }
     return { options, source: "agent" }
   }
   const text = stripCodeText(currentTurnText)
   if (thinkModeEnabled && !isAlreadyHighVariant(modelID) && detectThinkKeyword(text)) {
     options.reasoningEffort = "high"
-    options.thinking = { type: "enabled", budgetTokens: THINK_MODE_THINKING_BUDGET }
+    if (!portableReasoning) options.thinking = { type: "enabled", budgetTokens: THINK_MODE_THINKING_BUDGET }
     return { options, source: "think" }
   }
   return { options, source: null }

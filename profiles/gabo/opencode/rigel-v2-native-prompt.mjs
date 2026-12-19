@@ -131,11 +131,12 @@ function applyAgentTuning(body, tuning, shape) {
     if (responsesEffort !== undefined) payload.reasoning = { ...(body.reasoning && typeof body.reasoning === "object" ? body.reasoning : {}), effort: responsesEffort }
     if (tuning.textVerbosity !== undefined) payload.text = { ...(body.text && typeof body.text === "object" ? body.text : {}), verbosity: tuning.textVerbosity }
   } else {
-    // Chat Completions accepts the Anthropic-style `thinking` field verbatim
-    // (proven live on the opencode-go chat gateway).
-    if (tuning.thinking !== undefined) payload.thinking = tuning.thinking
+    // A chat gateway that rejects the Anthropic `thinking` carrier still honours
+    // the OpenAI effort key; derive it from the thinking budget when no explicit
+    // level exists instead of forwarding a field the destination may refuse.
     if (tuning.maxTokens !== undefined) payload.max_tokens = tuning.maxTokens
-    if (effort !== undefined) payload.reasoning_effort = effort
+    const chatEffort = effort ?? reasoningEffortFromThinking(tuning.thinking)
+    if (chatEffort !== undefined) payload.reasoning_effort = chatEffort
     if (tuning.textVerbosity !== undefined) payload.text_verbosity = tuning.textVerbosity
   }
   if (Object.keys(payload).length === 0) return undefined
@@ -236,17 +237,21 @@ export function createNativeContextHook({
       ? event.model.modelID
       : (typeof event.model?.id === "string" ? event.model.id : undefined)
     const tuning = typeof getAgentRequestBody === "function" ? getAgentRequestBody(agentName) : undefined
+    const providerID = typeof event.model?.providerID === "string" && event.model.providerID
+      ? event.model.providerID
+      : event.model?.provider
     const { options: reasoningOptions, source: reasoningSource } = buildReasoningOptions({
       tuning,
       currentTurnText: lastUserMessageText(event.messages),
       modelID,
+      providerID,
       thinkModeEnabled,
     })
     if (Object.keys(reasoningOptions).length > 0) {
       Object.assign(event.options ?? (event.options = {}), reasoningOptions)
       onAgentTuningApplied?.({
         agent: agentName,
-        providerID: event.model?.providerID ?? event.model?.provider,
+        providerID,
         shape: "context",
         source: reasoningSource,
         payload: reasoningOptions,

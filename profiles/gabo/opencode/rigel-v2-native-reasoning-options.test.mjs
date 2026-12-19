@@ -185,9 +185,31 @@ test("an enabled thinking budget becomes a reasoning level plus the Anthropic th
     tuning: { thinking: { type: "enabled", budgetTokens: 32000 } },
     currentTurnText: "plain",
     modelID: "gpt-5",
+    providerID: "anthropic",
   })
   expect(options).toEqual({ reasoningEffort: "high", thinking: { type: "enabled", budgetTokens: 32000 } })
   expect(source).toBe("agent")
+})
+
+test("portable reasoning providers receive only the effort carrier", () => {
+  const { options, source } = buildReasoningOptions({
+    tuning: { thinking: { type: "enabled", budgetTokens: 32000 } },
+    currentTurnText: "plain",
+    modelID: "deepseek-v4.1-flash",
+    providerID: "opencode-go",
+  })
+  expect(options).toEqual({ reasoningEffort: "high" })
+  expect(source).toBe("agent")
+})
+
+test("portable reasoning providers keep effort on the think-keyword path", () => {
+  const { options, source } = buildReasoningOptions({
+    currentTurnText: "please think",
+    modelID: "deepseek-v4.1-flash",
+    providerID: "opencode-go",
+  })
+  expect(options).toEqual({ reasoningEffort: "high" })
+  expect(source).toBe("think")
 })
 
 test("think keyword raises the reasoning level and the Anthropic thinking budget for the current turn", () => {
