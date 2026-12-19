@@ -94,6 +94,12 @@ describe("Rigel native OpenCode V2 delegation", () => {
     expect(taskResult(delegated)).toMatchObject({ content: expect.stringContaining("SPECIALIST_EVIDENCE"), metadata: { sessionID: "ses_child", agent: "Explore", background: false } })
   })
 
+  test("resumed task results do not carry a synthetic agent name", () => {
+    const result = taskResult({ sessionID: "ses_child", background: false, result: "done" })
+    expect(result.metadata).not.toHaveProperty("agent")
+    expect(result.content).not.toContain("agent:")
+  })
+
   // The team path binds a member into its worktree BETWEEN the session creation and
   // its first prompt, so the prompt must wait for that bind. A hook that is fired but
   // not awaited lets the first turn run in the wrong directory.
@@ -184,7 +190,7 @@ describe("Rigel native OpenCode V2 delegation", () => {
       sessionID: "ses_child",
       prompt: "continue the analysis",
     })
-    expect(resumed).toEqual({ sessionID: "ses_child", agent: "resumed", background: false, result: "continued" })
+    expect(resumed).toEqual({ sessionID: "ses_child", background: false, result: "continued" })
     expect(calls).toEqual([
       ["prompt", { sessionID: "ses_child", text: "<rigel-native-child-task>\ncontinue the analysis", resume: true }],
       ["wait", { sessionID: "ses_child" }],

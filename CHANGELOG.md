@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**Resumed delegated tasks no longer emit a synthetic `"resumed"` agent name.** The name leaked into tool-result metadata and made the host try to select an agent that does not exist, producing `Agent not found: "resumed"`. The `sessionID` alone identifies the resumed child.
+
 **Agent reasoning no longer sends the Anthropic `thinking` carrier to providers whose Responses-facing route rejects it.** On `opencode-go` models such as `deepseek-v4.1-flash`, agents with an enabled thinking budget failed with `thinking: requires a native Responses target; portable routing requires the full conversation in input`. The effort carrier is preserved, so reasoning stays enabled, and providers that consume `thinking` keep their budget. Works with OpenCode 2.5.1 and newer.
 
 **A delegated task that loses its connection to the host is reattached, or fails with `transport lost` within a bounded time.** Either way its lane is released and its own processes are cleaned up, so the next task starts instead of waiting. After a host restart, lanes still held by tasks that died are reclaimed. ([#9403](https://github.com/code-yeongyu/oh-my-openagent/issues/9403), [#9407](https://github.com/code-yeongyu/oh-my-openagent/pull/9407))

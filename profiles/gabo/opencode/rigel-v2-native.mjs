@@ -402,7 +402,7 @@ export function preSpawnModelKey(category, agent, agentOverrides) {
 function queuedTaskResult(decision, agentName) {
   return {
     content: `The background task was queued (taskId: ${decision.taskId}; key: ${decision.key}; limit: ${decision.limit}) and will start when a concurrency slot frees. It has NOT been created yet.`,
-    metadata: { taskId: decision.taskId, queued: true, key: decision.key, limit: decision.limit, agent: agentName },
+    metadata: { taskId: decision.taskId, queued: true, key: decision.key, limit: decision.limit, ...(typeof agentName === "string" && agentName ? { agent: agentName } : {}) },
   }
 }
 
@@ -1950,12 +1950,12 @@ export default {
               parentDirectory,
               route: "resume",
               resumeSessionID: input.task_id,
-              agent: { name: "resumed" },
+              // A resumed child keeps its own agent; no synthetic name is emitted.
               prompt,
               modelKey: "",
               loadSkills: requestedSkills,
             })
-            if (decision.queued) return queuedTaskResult(decision, "resumed")
+            if (decision.queued) return queuedTaskResult(decision)
             if (!decision.admitted) {
               throw new Error(`A background task requires a parent session; none was available (${decision.reason ?? "unknown"}).`)
             }
@@ -1963,7 +1963,7 @@ export default {
             if (!started?.sessionID) {
               throw new Error("The background child was admitted but did not start.")
             }
-            return taskResult({ sessionID: started.sessionID, agent: "resumed", background: true, taskId: decision.taskId })
+            return taskResult({ sessionID: started.sessionID, background: true, taskId: decision.taskId })
           }
           const agents = await listCallableAgentsFromClients(clients, location)
           const category = input.category

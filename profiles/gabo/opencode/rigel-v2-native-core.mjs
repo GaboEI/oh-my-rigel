@@ -190,12 +190,12 @@ export async function delegateNamedAgent({ client, location, agent, prompt, back
 export async function resumeDelegatedSession({ client, sessionID, prompt, background = false }) {
   const sessions = sessionApi(client)
   await sessions.prompt({ sessionID, text: childTaskPrompt(prompt), resume: true })
-  if (background) return { sessionID, agent: "resumed", background }
+  if (background) return { sessionID, background }
   if (typeof sessions.wait !== "function" || typeof sessions.context !== "function") {
     throw new Error("OpenCode V2 session.wait/session.context is unavailable for foreground continuation")
   }
   await sessions.wait({ sessionID })
-  return { sessionID, agent: "resumed", background, result: completedChildText(await sessions.context({ sessionID })) }
+  return { sessionID, background, result: completedChildText(await sessions.context({ sessionID })) }
 }
 
 export async function delegateNamedAgentFromClients({ clients, ...input }) {
@@ -265,17 +265,21 @@ export function taskResult({ sessionID, agent, background, result, taskId }) {
     ? "The subagent is working in the background."
     : "The subagent has been started."
   const idSuffix = typeof taskId === "string" && taskId ? ` taskId: ${taskId};` : ""
+  const agentName = typeof agent === "string" && agent.trim() ? agent.trim() : undefined
+  const agentSuffix = agentName ? ` agent: ${agentName}.` : ""
+  // A resumed child keeps its original agent; emitting a synthetic name makes
+  // the host try to select an agent that does not exist. sessionID identifies it.
   // A foreground child that returned no text still needs a non-empty lifecycle
   // wrapper for the model. The wrapper hides the emptiness from a text-only
   // reader, so the signal travels in metadata for the `execute.after` detector;
   // a background spawn is never an empty-response case.
   const childEmpty = !background && !result
   const returned = background
-    ? `${lifecycle}${idSuffix} sessionID: ${sessionID}; agent: ${agent}.`
-    : `The subagent completed. sessionID: ${sessionID}; agent: ${agent}.\n\n<rigel-native-child-result>\n${result || "(The child returned no text.)"}\n</rigel-native-child-result>`
+    ? `${lifecycle}${idSuffix} sessionID: ${sessionID};${agentSuffix}`
+    : `The subagent completed. sessionID: ${sessionID};${agentSuffix}\n\n<rigel-native-child-result>\n${result || "(The child returned no text.)"}\n</rigel-native-child-result>`
   return {
     content: returned,
-    metadata: { sessionID, agent, background, childEmpty, ...(typeof taskId === "string" && taskId ? { taskId } : {}) },
+    metadata: { sessionID, ...(agentName ? { agent: agentName } : {}), background, childEmpty, ...(typeof taskId === "string" && taskId ? { taskId } : {}) },
   }
 }
 
