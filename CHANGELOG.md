@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**The full profile suite can be run without host-environment contamination.** `npm run test:full-isolated` builds a disposable HOME/XDG environment before running `profiles/gabo`, so installer tests no longer read the real machine's mise configuration and fail for unrelated reasons. The default timeout was raised to 20 s for the slow goal-vendor materialization tests.
+
 **Interrupting `rigel_task` now aborts the delegated child instead of leaving it running as an orphan.** The tool's abort signal reaches foreground delegation and the background readiness window; the child session is interrupted once and no fallback client starts a second child.
 
 **Restored background children are classified for liveness before they occupy a concurrency slot.** A child whose session is gone or stopped now ends once and wakes its parent, so a dead holder can no longer block a model bucket forever. A live or unclassifiable child keeps its slot.
