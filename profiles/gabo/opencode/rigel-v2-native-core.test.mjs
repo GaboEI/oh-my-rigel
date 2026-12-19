@@ -94,6 +94,81 @@ describe("Rigel native OpenCode V2 delegation", () => {
     expect(taskResult(delegated)).toMatchObject({ content: expect.stringContaining("SPECIALIST_EVIDENCE"), metadata: { sessionID: "ses_child", agent: "Explore", background: false } })
   })
 
+  test("abort before delegation creates no child", async () => {
+    const calls = []
+    const controller = new AbortController()
+    controller.abort()
+    const client = { session: { create: async () => { calls.push("create"); return { data: { id: "ses_child" } } }, prompt: async () => ({ data: {} }) } }
+    await expect(delegateNamedAgent({
+      client,
+      location: { directory: "/isolated/project" },
+      agent: { id: "explore", name: "Explore", mode: "subagent" },
+      prompt: "work",
+      signal: controller.signal,
+      abortChild: () => calls.push("abort"),
+    })).rejects.toThrow("Delegation interrupted before child creation")
+    expect(calls).toEqual([])
+  })
+
+  test("abort while a foreground child is waiting interrupts it and returns no result", async () => {
+    let markWaitStarted
+    const waitStarted = new Promise((resolve) => { markWaitStarted = resolve })
+    const controller = new AbortController()
+    const aborted = []
+    const client = {
+      session: {
+        create: async () => ({ data: { id: "ses_child" } }),
+        prompt: async () => ({ data: {} }),
+        wait: async () => {
+          markWaitStarted()
+          return new Promise((resolve) => controller.signal.addEventListener("abort", resolve, { once: true }))
+        },
+        context: async () => ({ data: [{ type: "assistant", content: [{ type: "text", text: "SHOULD_NOT_APPEAR" }] }] }),
+      },
+    }
+    const delegation = delegateNamedAgent({
+      client,
+      location: { directory: "/isolated/project" },
+      agent: { id: "explore", name: "Explore", mode: "subagent" },
+      prompt: "work",
+      signal: controller.signal,
+      abortChild: (sessionID) => aborted.push(sessionID),
+    })
+    await waitStarted
+    controller.abort()
+    await expect(delegation).rejects.toThrow("Delegation interrupted")
+    expect(aborted).toEqual(["ses_child"])
+  })
+
+  test("abort while a resumed foreground child is waiting interrupts it", async () => {
+    let markWaitStarted
+    const waitStarted = new Promise((resolve) => { markWaitStarted = resolve })
+    const controller = new AbortController()
+    const aborted = []
+    const client = {
+      session: {
+        create: async () => ({ data: { id: "ses_existing" } }),
+        prompt: async () => ({ data: {} }),
+        wait: async () => {
+          markWaitStarted()
+          return new Promise((resolve) => controller.signal.addEventListener("abort", resolve, { once: true }))
+        },
+        context: async () => ({ data: [] }),
+      },
+    }
+    const resumed = resumeDelegatedSession({
+      client,
+      sessionID: "ses_existing",
+      prompt: "continue",
+      signal: controller.signal,
+      abortChild: (sessionID) => aborted.push(sessionID),
+    })
+    await waitStarted
+    controller.abort()
+    await expect(resumed).rejects.toThrow("Continuation interrupted")
+    expect(aborted).toEqual(["ses_existing"])
+  })
+
   test("resumed task results do not carry a synthetic agent name", () => {
     const result = taskResult({ sessionID: "ses_child", background: false, result: "done" })
     expect(result.metadata).not.toHaveProperty("agent")

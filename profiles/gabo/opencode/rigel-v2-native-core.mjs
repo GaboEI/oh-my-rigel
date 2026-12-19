@@ -151,8 +151,9 @@ export function completedChildText(response) {
   return text ?? ""
 }
 
-export async function delegateNamedAgent({ client, location, agent, prompt, background = false, model, parentSessionID, onChildSession }) {
+export async function delegateNamedAgent({ client, location, agent, prompt, background = false, model, parentSessionID, onChildSession, signal, abortChild }) {
   const sessions = sessionApi(client)
+  if (signal?.aborted) throw new Error("Delegation interrupted before child creation")
   const created = await sessions.create({
     agent: agent.id ?? agent.name,
     location,
@@ -182,25 +183,69 @@ export async function delegateNamedAgent({ client, location, agent, prompt, back
   if (typeof sessions.wait !== "function" || typeof sessions.context !== "function") {
     throw new Error("OpenCode V2 session.wait/session.context is unavailable for foreground delegation")
   }
-  await sessions.wait({ sessionID })
+  const onAbort = () => {
+    if (typeof abortChild !== "function") return
+    try {
+      const pending = abortChild(sessionID)
+      if (pending && typeof pending.catch === "function") {
+        pending.catch((error) => console.error(`[oh-my-rigel] child abort failed: ${error instanceof Error ? error.message : String(error)}`))
+      }
+    } catch (error) {
+      console.error(`[oh-my-rigel] child abort failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (signal?.aborted) {
+    onAbort()
+    throw new Error("Delegation interrupted")
+  }
+  signal?.addEventListener?.("abort", onAbort, { once: true })
+  try {
+    await sessions.wait({ sessionID })
+  } finally {
+    signal?.removeEventListener?.("abort", onAbort)
+  }
+  if (signal?.aborted) throw new Error("Delegation interrupted")
   const result = completedChildText(await sessions.context({ sessionID }))
   return { sessionID, agent: agent.name, background, result }
 }
 
-export async function resumeDelegatedSession({ client, sessionID, prompt, background = false }) {
+export async function resumeDelegatedSession({ client, sessionID, prompt, background = false, signal, abortChild }) {
   const sessions = sessionApi(client)
+  if (signal?.aborted) throw new Error("Continuation interrupted before prompt")
   await sessions.prompt({ sessionID, text: childTaskPrompt(prompt), resume: true })
   if (background) return { sessionID, background }
   if (typeof sessions.wait !== "function" || typeof sessions.context !== "function") {
     throw new Error("OpenCode V2 session.wait/session.context is unavailable for foreground continuation")
   }
-  await sessions.wait({ sessionID })
+  const onAbort = () => {
+    if (typeof abortChild !== "function") return
+    try {
+      const pending = abortChild(sessionID)
+      if (pending && typeof pending.catch === "function") {
+        pending.catch((error) => console.error(`[oh-my-rigel] child abort failed: ${error instanceof Error ? error.message : String(error)}`))
+      }
+    } catch (error) {
+      console.error(`[oh-my-rigel] child abort failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (signal?.aborted) {
+    onAbort()
+    throw new Error("Continuation interrupted")
+  }
+  signal?.addEventListener?.("abort", onAbort, { once: true })
+  try {
+    await sessions.wait({ sessionID })
+  } finally {
+    signal?.removeEventListener?.("abort", onAbort)
+  }
+  if (signal?.aborted) throw new Error("Continuation interrupted")
   return { sessionID, background, result: completedChildText(await sessions.context({ sessionID })) }
 }
 
 export async function delegateNamedAgentFromClients({ clients, ...input }) {
   const diagnostics = []
   for (const client of clients.filter(Boolean)) {
+    if (input.signal?.aborted) throw new Error("Delegation interrupted")
     try {
       return await delegateNamedAgent({ ...input, client })
     } catch (error) {
@@ -213,6 +258,7 @@ export async function delegateNamedAgentFromClients({ clients, ...input }) {
 export async function resumeDelegatedSessionFromClients({ clients, ...input }) {
   const diagnostics = []
   for (const client of clients.filter(Boolean)) {
+    if (input.signal?.aborted) throw new Error("Continuation interrupted")
     try {
       return await resumeDelegatedSession({ ...input, client })
     } catch (error) {
