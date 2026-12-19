@@ -81,6 +81,12 @@ try {
   }
   copyRuntimeFile("rigel-v2-native.mjs")
   for (const name of discoverRuntimeModules(path.join(sourceRoot, "profiles/gabo/opencode"))) copyRuntimeFile(name)
+  // The materialized runtime resolves packages from its own directory; a bare
+  // copy into /tmp cannot see the repo's node_modules and the plugin refuses to
+  // load on htmlparser2. Link it so the harness exercises the real runtime.
+  if (!fs.existsSync(path.join(runtime, "node_modules"))) {
+    fs.symlinkSync(path.join(sourceRoot, "node_modules"), path.join(runtime, "node_modules"), "dir")
+  }
   fs.copyFileSync(path.join(sourceRoot, "packages/prompts-core/prompts/ultrawork/default.md"), path.join(runtime, "prompts/ultrawork-default.md"))
   fs.writeFileSync(path.join(runtime, "rigel-v2-native-agent-manifest.mjs"), `export default ${JSON.stringify({
     defaultAgent: "Sisyphus - ultraworker",
