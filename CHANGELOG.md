@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**Restored background children are classified for liveness before they occupy a concurrency slot.** A child whose session is gone or stopped now ends once and wakes its parent, so a dead holder can no longer block a model bucket forever. A live or unclassifiable child keeps its slot.
+
 **Resumed delegated tasks no longer emit a synthetic `"resumed"` agent name.** The name leaked into tool-result metadata and made the host try to select an agent that does not exist, producing `Agent not found: "resumed"`. The `sessionID` alone identifies the resumed child.
 
 **Agent reasoning no longer sends the Anthropic `thinking` carrier to providers whose Responses-facing route rejects it.** On `opencode-go` models such as `deepseek-v4.1-flash`, agents with an enabled thinking budget failed with `thinking: requires a native Responses target; portable routing requires the full conversation in input`. The effort carrier is preserved, so reasoning stays enabled, and providers that consume `thinking` keep their budget. Works with OpenCode 2.5.1 and newer.

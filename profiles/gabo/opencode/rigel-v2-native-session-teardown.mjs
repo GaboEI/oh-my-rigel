@@ -157,7 +157,7 @@ function normalizedText(error) {
  * a missing ROUTE or METHOD - a broken endpoint says nothing about the session -
  * and a "route not found" 404 must not be read as a deleted session.
  */
-function isNotFoundError(error) {
+export function isNotFoundError(error) {
   // A refusal is never a not-found, even when the body masks the 404.
   if (isPermissionFailure(error)) return false
   const status = errorStatus(error)
@@ -218,7 +218,7 @@ function sessionIdOf(value) {
  *  - "absent-weak": an empty/`data: null` answer (absence only from the primary probe)
  *  - "unknown": anything unrecognized - never read as absence (note 5)
  */
-function classifyPresence(value) {
+export function classifyPresence(value) {
   if (value === undefined || value === null || value === false) return "absent-weak"
   if (typeof value !== "object") return "unknown"
   // The v2 SDK does not throw on 404: it returns { data: undefined, error: { name: "NotFound" } }.
