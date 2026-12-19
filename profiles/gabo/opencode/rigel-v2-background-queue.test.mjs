@@ -284,6 +284,72 @@ describe("#given queue introspection", () => {
   })
 })
 
+describe("#given holders restored into a queue bucket", () => {
+  describe("#when the bucket limit is 2 and three holders are adopted", () => {
+    test("#then all restored holders count without creating waiters", () => {
+      // given
+      const queue = createBackgroundQueue({ defaultConcurrency: 2 })
+
+      // when
+      const first = queue.adopt("m", "held-1")
+      const second = queue.adopt("m", "held-2")
+      const third = queue.adopt("m", "held-3")
+      const key = queue.getKeyForModel("m")
+      const fresh = queue.enqueue("m", "fresh")
+
+      // then
+      expect([first, second, third]).toEqual([
+        { key: "m", limit: 2 },
+        { key: "m", limit: 2 },
+        { key: "m", limit: 2 },
+      ])
+      expect(queue.getCount(key)).toBe(3)
+      expect(queue.getQueueLength(key)).toBe(1)
+      expect(fresh).toEqual({ admitted: false, queued: true, key: "m", limit: 2 })
+    })
+  })
+
+  describe("#when adopted holders exceed the current limit and release", () => {
+    test("#then no waiter is granted until releasing below the remembered limit", () => {
+      // given
+      const config = { defaultConcurrency: 2 }
+      const queue = createBackgroundQueue(config)
+      const { key } = queue.adopt("m", "held-1")
+      queue.adopt("m", "held-2")
+      queue.adopt("m", "held-3")
+      queue.enqueue("m", "waiting")
+
+      // when: both waiters enter before the live config changes
+      queue.enqueue("m", "also-waiting")
+      config.defaultConcurrency = 4
+      const firstRelease = queue.release(key)
+      const secondRelease = queue.release(key)
+
+      // then: count 2 is still at the limit, so V1-style handoff now resumes
+      expect(firstRelease).toEqual({ granted: null, count: 2 })
+      expect(secondRelease).toEqual({ granted: { taskId: "waiting" }, count: 2 })
+      expect(queue.getCount(key)).toBe(2)
+      expect(queue.getQueueLength(key)).toBe(1)
+    })
+  })
+
+  describe("#when the configured limit is Infinity", () => {
+    test("#then adoption returns the resolved config without counting a holder", () => {
+      // given
+      const queue = createBackgroundQueue({ defaultConcurrency: 0 })
+
+      // when
+      const adopted = queue.adopt("m", "held")
+      const fresh = queue.enqueue("m", "fresh")
+
+      // then
+      expect(adopted).toEqual({ key: "m", limit: Infinity })
+      expect(fresh.admitted).toBe(true)
+      expect(queue.getCount(adopted.key)).toBe(0)
+    })
+  })
+})
+
 describe("#given the real V1 ConcurrencyManager", () => {
   describe("#when a queued waiter is cancelled", () => {
     test("#then the rejection message is byte-identical to the V2 queue error", async () => {

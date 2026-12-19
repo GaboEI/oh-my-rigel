@@ -52,6 +52,49 @@ function tick(ms = 5) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+// A durable store the test seeds directly, exactly as a previous process would
+// have left it. `listCalls` proves how many times a restore enumerated parents.
+function createMemoryStore() {
+  const state = new Map()
+  return {
+    listCalls: 0,
+    async write(parent, snapshot) { state.set(parent, snapshot); return true },
+    async read(parent) { return state.get(parent) ?? null },
+    async list() { this.listCalls += 1; return [...state.keys()] },
+    async clear(parent) { state.delete(parent) },
+    seed(parent, snapshot) { state.set(parent, snapshot) },
+    peek(parent) { return state.get(parent) ?? null },
+  }
+}
+
+function seedDurableParent(store, parentSessionID, { tasks = [], wakes = [], parentDirectory } = {}) {
+  store.seed(parentSessionID, {
+    schema: 1,
+    parentSessionID,
+    ...(parentDirectory ? { parentDirectory } : {}),
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    tasks,
+    wakes,
+  })
+}
+
+function seedDurableTask(overrides = {}) {
+  return {
+    taskId: "t1",
+    status: "running",
+    route: "subagent",
+    agent: { name: "x" },
+    model: "m",
+    key: "m",
+    limit: 1,
+    sessionID: "ses_t1",
+    prompt: null,
+    loadSkills: [],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  }
+}
+
 function createEventFeed() {
   const queue = []
   let notify
@@ -378,6 +421,432 @@ describe("#given durable background state from a previous process", () => {
     expect(managerB.has("ses_t1")).toBe(true)
     managerB.dispose()
   })
+
+  test("#when a restored running child is gone #then its slot is released, the parent wakes once and the queued sibling starts", async () => {
+    // given: the incident shape - a running record whose session still exists in
+    // the database but is idle, which the injected probe classifies as `ended`,
+    // plus a queued sibling in a bucket that the zombie was occupying.
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", {
+      tasks: [
+        seedDurableTask({ taskId: "dead", sessionID: "ses_dead" }),
+        seedDurableTask({ taskId: "sibling", status: "queued", sessionID: null, prompt: "b" }),
+      ],
+    })
+    const probed = []
+    const wakes = []
+    const starts = []
+    const siblingStarted = deferred()
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async (descriptor, onSession) => {
+        starts.push(descriptor.taskId)
+        onSession(`ses_${descriptor.taskId}`)
+        siblingStarted.resolve(descriptor.taskId)
+        return { sessionID: `ses_${descriptor.taskId}` }
+      },
+      runHandoff: async ({ status }) => { wakes.push(status) },
+      probeChild: async (task) => {
+        probed.push(task.sessionID)
+        if (task.sessionID === "ses_dead") return { kind: "ended", status: "interrupted" }
+        return { kind: "unknown" }
+      },
+    })
+
+    // when
+    const summary = await manager.restore()
+    await withTimeout(siblingStarted.promise, 2000, "the queued sibling never started")
+    await manager.whenIdle()
+
+    // then: the dead holder never counted, the parent got exactly one wake with
+    // the probed terminal status, and the sibling owns the only slot
+    expect(probed).toEqual(["ses_dead"])
+    expect(wakes).toEqual(["interrupted"])
+    expect(starts).toEqual(["sibling"])
+    expect(summary.terminal).toBe(1)
+    expect(manager.runningCount("p")).toBe(1)
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 0 })
+
+    // when the sibling finishes #then the bucket empties and a fresh admit is immediate
+    manager.enqueueHandoff("ses_sibling", "succeeded")
+    await manager.whenIdle()
+    expect(manager.queueStats("m")).toEqual({ count: 0, queued: 0 })
+    const fresh = manager.admit({ taskId: "fresh", parentSessionID: "p", agent: { name: "x" }, prompt: "c", modelKey: "m" })
+    expect(fresh.admitted).toBe(true)
+    await fresh.ready
+    await manager.dispose()
+  })
+
+  test("#when a restored running child is still live #then it keeps its slot and no wake is delivered", async () => {
+    // given
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", {
+      tasks: [
+        seedDurableTask({ taskId: "live", sessionID: "ses_live" }),
+        seedDurableTask({ taskId: "sibling", status: "queued", sessionID: null, prompt: "b" }),
+      ],
+    })
+    const probed = []
+    const wakes = []
+    const starts = []
+    const siblingStarted = deferred()
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async (descriptor, onSession) => {
+        starts.push(descriptor.taskId)
+        onSession(`ses_${descriptor.taskId}`)
+        siblingStarted.resolve(descriptor.taskId)
+        return { sessionID: `ses_${descriptor.taskId}` }
+      },
+      runHandoff: async ({ status }) => { wakes.push(status) },
+      probeChild: async (task) => { probed.push(task.sessionID); return { kind: "live" } },
+    })
+
+    // when
+    const summary = await manager.restore()
+    await manager.whenIdle()
+
+    // then: the live child is classified once, adopted, and never woken
+    expect(probed).toEqual(["ses_live"])
+    expect(summary.running).toBe(1)
+    expect(summary.terminal).toBe(0)
+    expect(starts).toEqual([])
+    expect(wakes).toEqual([])
+    expect(manager.runningCount("p")).toBe(1)
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 1 })
+
+    // when the live child really finishes #then the queued sibling takes the slot
+    manager.enqueueHandoff("ses_live", "succeeded")
+    await withTimeout(siblingStarted.promise, 2000, "the queued sibling never started")
+    expect(starts).toEqual(["sibling"])
+    await manager.whenIdle()
+    await manager.dispose()
+  })
+
+  test("#when the probe cannot decide #then the slot stays held until admission pressure re-probes it", async () => {
+    // given: a probe that fails closed on the restore pass
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", { tasks: [seedDurableTask({ taskId: "unknown", sessionID: "ses_unknown" })] })
+    const probed = []
+    const wakes = []
+    const starts = []
+    const freshStarted = deferred()
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async (descriptor, onSession) => {
+        starts.push(descriptor.taskId)
+        onSession(`ses_${descriptor.taskId}`)
+        freshStarted.resolve(descriptor.taskId)
+        return { sessionID: `ses_${descriptor.taskId}` }
+      },
+      runHandoff: async ({ status }) => { wakes.push(status) },
+      probeChild: async (task) => {
+        probed.push(task.sessionID)
+        if (probed.length === 1) throw new Error("session status unavailable")
+        return { kind: "ended", status: "failed", cause: "child session no longer exists" }
+      },
+    })
+
+    // when: the restore probe cannot decide
+    await manager.restore()
+    await manager.whenIdle()
+
+    // then: the unknown holder keeps its slot (fail closed) and is not woken
+    expect(probed).toEqual(["ses_unknown"])
+    expect(wakes).toEqual([])
+    expect(starts).toEqual([])
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 0 })
+
+    // when: a new request needs the bucket, so admission pressure re-probes it
+    const decision = manager.admit({ taskId: "fresh", parentSessionID: "p", agent: { name: "x" }, prompt: "b", modelKey: "m" })
+    expect([decision.admitted, decision.queued]).toEqual([false, true])
+    await withTimeout(freshStarted.promise, 2000, "the re-probed bucket never admitted the waiter")
+
+    // then: the ended holder gave up its slot and its parent woke exactly once
+    expect(probed).toEqual(["ses_unknown", "ses_unknown"])
+    expect(wakes).toEqual(["failed"])
+    expect(starts).toEqual(["fresh"])
+    expect(manager.runningCount("p")).toBe(1)
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 0 })
+    await manager.whenIdle()
+    await manager.dispose()
+  })
+
+  test("#when two parents hold restored running children #then every holder is counted before a queued sibling is admitted", async () => {
+    // given: p1 owns a running child AND a queued sibling; p2 owns another
+    // running child. The limit is 2, so admitting the sibling early would run 3.
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p1", {
+      tasks: [
+        seedDurableTask({ taskId: "t1", sessionID: "ses_t1" }),
+        seedDurableTask({ taskId: "t2", status: "queued", sessionID: null, prompt: "b", limit: 2 }),
+      ],
+    })
+    seedDurableParent(store, "p2", { tasks: [seedDurableTask({ taskId: "t3", sessionID: "ses_t3" })] })
+    const starts = []
+    const promoted = deferred()
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 2 },
+      startChild: async (descriptor, onSession) => {
+        starts.push(descriptor.taskId)
+        onSession(`ses_${descriptor.taskId}`)
+        promoted.resolve(descriptor.taskId)
+        return { sessionID: `ses_${descriptor.taskId}` }
+      },
+      runHandoff: async () => {},
+      probeChild: async () => ({ kind: "live" }),
+    })
+
+    // when
+    const summary = await manager.restore()
+    await manager.whenIdle()
+
+    // then: both holders are counted before the queued sibling is considered
+    expect(summary.running).toBe(2)
+    expect(starts).toEqual([])
+    expect(manager.queueStats("m")).toEqual({ count: 2, queued: 1 })
+    expect(manager.runningCount("p1")).toBe(1)
+    expect(manager.runningCount("p2")).toBe(1)
+
+    // when one holder finishes #then the queued sibling takes the freed slot
+    manager.enqueueHandoff("ses_t1", "succeeded")
+    await withTimeout(promoted.promise, 2000, "the queued sibling never started")
+    expect(starts).toEqual(["t2"])
+    await manager.whenIdle()
+    expect(manager.queueStats("m")).toEqual({ count: 2, queued: 0 })
+    await manager.dispose()
+  })
+
+  test("#when the restored record carries stale bucket metadata #then adoption re-keys it to the live config", async () => {
+    // given: a durable record keyed under a bucket the current config does not
+    // resolve, with a limit that no longer exists
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", { tasks: [seedDurableTask({ taskId: "t1", key: "stale-bucket", limit: 99 })] })
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 2 },
+      startChild: async () => ({ sessionID: "ses_unused" }),
+      runHandoff: async () => {},
+      probeChild: async () => ({ kind: "live" }),
+    })
+
+    // when
+    await manager.restore()
+    await manager.whenIdle()
+
+    // then: the live config decides the bucket and the limit
+    const record = manager.getTask("t1")
+    expect([record.key, record.limit]).toEqual(["m", 2])
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 0 })
+    expect(manager.queueStats("stale-bucket")).toEqual({ count: 0, queued: 0 })
+
+    // when it finishes #then the CURRENT bucket is freed instead of stranding the count
+    expect(manager.cancel("t1")).toMatchObject({ cancelled: true, mode: "running" })
+    await manager.flush()
+    expect(manager.queueStats("m")).toEqual({ count: 0, queued: 0 })
+    await manager.dispose()
+  })
+
+  test("#when a foreign parent's restored children are dead #then the parent wakes without materializing its marker during restore", async () => {
+    // given: a parent belonging to another project, and a pump gate that keeps
+    // wake delivery from writing that marker while restore is still running
+    const activeDir = createTestDirectory()
+    const foreignDir = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "pA", {
+      parentDirectory: foreignDir,
+      tasks: [
+        seedDurableTask({ taskId: "dead-1", sessionID: "ses_dead_1" }),
+        seedDurableTask({ taskId: "dead-2", sessionID: "ses_dead_2" }),
+      ],
+    })
+    const delivery = deferred()
+    const markerWhileRestoring = []
+    const wakes = []
+    const manager = createBackgroundManager({
+      directory: activeDir, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async () => ({ sessionID: "ses_unused" }),
+      runHandoff: async ({ status }) => { wakes.push(status); await delivery.promise },
+      probeChild: async () => {
+        // sampled while the manager is still reconciling: a restore-time
+        // completion that refreshed the marker would already be visible here
+        markerWhileRestoring.push(readBackgroundMarker(foreignDir, "pA"))
+        return { kind: "ended", status: "interrupted" }
+      },
+    })
+
+    // when
+    await manager.restore()
+
+    // then: no restore-time completion materialized the foreign marker
+    expect(markerWhileRestoring).toEqual([null, null])
+
+    // when the wakes are delivered #then each dead child woke its parent once
+    delivery.resolve()
+    await withTimeout(manager.whenIdle(), 2000, "restored wakes were never delivered")
+    await manager.dispose()
+    expect(wakes).toEqual(["interrupted", "interrupted"])
+    // the delivery owns the marker afterwards: it settles idle, never active
+    expect(readBackgroundMarker(foreignDir, "pA")?.state).toBe("idle")
+    expect(readBackgroundMarker(activeDir, "pA")).toBeNull()
+  })
+
+  test("#when restore runs twice #then no record, slot or wake is duplicated", async () => {
+    // given
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", {
+      tasks: [
+        seedDurableTask({ taskId: "t1", sessionID: "ses_t1" }),
+        seedDurableTask({ taskId: "t2", status: "queued", sessionID: null, prompt: "b" }),
+      ],
+    })
+    const probed = []
+    const starts = []
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async (descriptor, onSession) => { starts.push(descriptor.taskId); onSession(`ses_${descriptor.taskId}`); return { sessionID: `ses_${descriptor.taskId}` } },
+      runHandoff: async () => {},
+      probeChild: async (task) => { probed.push(task.sessionID); return { kind: "live" } },
+    })
+
+    // when
+    const first = await manager.restore()
+    const second = await manager.restore()
+    await manager.whenIdle()
+
+    // then: the second pass re-admits nothing and re-probes nothing
+    expect([first.parents, second.parents]).toEqual([1, 1])
+    expect(probed).toEqual(["ses_t1"])
+    expect(manager.activeCount("p")).toBe(2)
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 1 })
+    expect(starts).toEqual([])
+    await manager.dispose()
+  })
+
+  test("#when a stale durable snapshot still lists a finalized child #then restore does not resurrect or re-wake it", async () => {
+    // given: a dead running child and a store whose snapshot does not advance
+    // (the write that should have replaced it never landed)
+    const directory = createTestDirectory()
+    const stale = {
+      schema: 1,
+      parentSessionID: "p",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      tasks: [seedDurableTask({ taskId: "dead", sessionID: "ses_dead" })],
+      wakes: [],
+    }
+    const store = {
+      async write() { return true },
+      async read() { return JSON.parse(JSON.stringify(stale)) },
+      async list() { return ["p"] },
+      async clear() {},
+    }
+    const probed = []
+    const wakes = []
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async () => ({ sessionID: "ses_unused" }),
+      runHandoff: async ({ status }) => { wakes.push(status) },
+      probeChild: async (task) => { probed.push(task.sessionID); return { kind: "ended", status: "interrupted" } },
+    })
+    await manager.restore()
+    await manager.whenIdle()
+    expect(wakes).toEqual(["interrupted"])
+
+    // when: the same stale snapshot is reconciled again
+    const summary = await manager.restore()
+    await manager.whenIdle()
+
+    // then: the finalized child is not resurrected and its parent is not re-woken
+    expect(summary.terminal).toBe(0)
+    expect(probed).toEqual(["ses_dead"])
+    expect(wakes).toEqual(["interrupted"])
+    expect(manager.getTask("dead")).toBeUndefined()
+    expect(manager.runningCount("p")).toBe(0)
+    await manager.dispose()
+  })
+
+  test("#when two restores run concurrently #then they reconcile the durable state once", async () => {
+    // given
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", { tasks: [seedDurableTask({ taskId: "t1", sessionID: "ses_t1" })] })
+    const probed = []
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async () => ({ sessionID: "ses_unused" }),
+      runHandoff: async () => {},
+      probeChild: async (task) => { probed.push(task.sessionID); return { kind: "live" } },
+    })
+
+    // when
+    const [first, second] = await Promise.all([manager.restore(), manager.restore()])
+    await manager.whenIdle()
+
+    // then: one enumeration, one adoption, one count
+    expect(store.listCalls).toBe(1)
+    expect(first).toBe(second)
+    expect(probed).toEqual(["ses_t1"])
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 0 })
+    await manager.dispose()
+  })
+
+  test("#when a granted child cannot start #then the freed slot reaches the next waiter instead of leaking", async () => {
+    // given: an unverifiable holder, two queued siblings, and a spawner that
+    // rejects for the first sibling
+    const directory = createTestDirectory()
+    const store = createMemoryStore()
+    seedDurableParent(store, "p", {
+      tasks: [
+        seedDurableTask({ taskId: "holder", sessionID: "ses_holder" }),
+        seedDurableTask({ taskId: "broken", status: "queued", sessionID: null, prompt: "b" }),
+        seedDurableTask({ taskId: "next", status: "queued", sessionID: null, prompt: "c" }),
+      ],
+    })
+    const probed = []
+    const wakes = []
+    const starts = []
+    const nextStarted = deferred()
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async (descriptor, onSession) => {
+        if (descriptor.taskId === "broken") throw new Error("spawn failed")
+        starts.push(descriptor.taskId)
+        onSession(`ses_${descriptor.taskId}`)
+        nextStarted.resolve(descriptor.taskId)
+        return { sessionID: `ses_${descriptor.taskId}` }
+      },
+      runHandoff: async ({ status }) => { wakes.push(status) },
+      onError: () => {},
+      probeChild: async (task) => {
+        probed.push(task.sessionID)
+        if (probed.length === 1) throw new Error("session status unavailable")
+        return { kind: "ended", status: "interrupted" }
+      },
+    })
+
+    // when: admission pressure re-probes and ends the holder, the grant goes to
+    // the sibling whose spawn fails, and the slot must move on
+    await manager.restore()
+    await withTimeout(nextStarted.promise, 2000, "the slot never reached the next waiter")
+    await manager.whenIdle()
+
+    // then
+    expect(wakes).toEqual(["interrupted"])
+    expect(starts).toEqual(["next"])
+    expect(manager.getTask("broken")).toBeUndefined()
+    expect(manager.queueStats("m")).toEqual({ count: 1, queued: 0 })
+
+    // and finishing the survivor returns the bucket to zero (no leaked count)
+    manager.enqueueHandoff("ses_next", "succeeded")
+    await manager.whenIdle()
+    expect(manager.queueStats("m")).toEqual({ count: 0, queued: 0 })
+    await manager.dispose()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -585,6 +1054,76 @@ describe("#given a clean plugin dispose and a new instance", () => {
     await manager.dispose()
     const state = await createFileBackgroundState(directory).read("p")
     expect(state.tasks.some((task) => task.taskId === "t1")).toBe(true)
+  })
+
+  test("#when every child died while the plugin was unloaded #then every slot is freed and every parent wake fires", async () => {
+    // given: three children running when the plugin unloaded
+    const directory = createTestDirectory()
+    const aborted = []
+    const managerA = createBackgroundManager({
+      directory, stateStore: createFileBackgroundState(directory), config: { defaultConcurrency: 3 },
+      startChild: async (descriptor, onSession) => { onSession(`ses_${descriptor.taskId}`); return { sessionID: `ses_${descriptor.taskId}` } },
+      runHandoff: async () => {},
+      abortChild: (sessionID) => { aborted.push(sessionID) },
+    })
+    for (const taskId of ["t1", "t2", "t3"]) {
+      managerA.admit({ taskId, parentSessionID: "p", agent: { name: "x" }, prompt: taskId, modelKey: "m" })
+    }
+    await managerA.flush()
+    expect(managerA.runningCount("p")).toBe(3)
+    await managerA.dispose() // a clean unload must keep the durable records
+
+    // when: the reloaded instance probes every restored child and none is alive
+    const wakes = []
+    const managerB = createBackgroundManager({
+      directory, stateStore: createFileBackgroundState(directory), config: { defaultConcurrency: 3 },
+      startChild: async () => ({ sessionID: "ses_unused" }),
+      runHandoff: async ({ status }) => { wakes.push(status) },
+      probeChild: async () => ({ kind: "ended", status: "interrupted" }),
+      abortChild: (sessionID) => { aborted.push(sessionID) },
+    })
+    const summary = await managerB.restore()
+    await withTimeout(managerB.whenIdle(), 2000, "restored wakes were never delivered")
+
+    // then: no slot survives the dead children and each one wakes its parent once
+    expect(summary.running).toBe(0)
+    expect(summary.terminal).toBe(3)
+    expect(wakes).toEqual(["interrupted", "interrupted", "interrupted"])
+    expect(managerB.runningCount("p")).toBe(0)
+    expect(managerB.queueStats("m")).toEqual({ count: 0, queued: 0 })
+    expect(aborted).toEqual([]) // dispose and restore never abort live work
+    await managerB.dispose()
+  })
+
+  test("#when a startChild resolves after dispose #then it cannot overwrite the restored durable state", async () => {
+    // given: a spawn that is still creating its child when the plugin unloads
+    const directory = createTestDirectory()
+    const store = createFileBackgroundState(directory)
+    const gate = deferred()
+    const manager = createBackgroundManager({
+      directory, stateStore: store, config: { defaultConcurrency: 1 },
+      startChild: async (descriptor, onSession) => {
+        await gate.promise
+        onSession(`ses_${descriptor.taskId}`)
+        return { sessionID: `ses_${descriptor.taskId}` }
+      },
+      runHandoff: async () => {},
+    })
+    const decision = manager.admit({ taskId: "t1", parentSessionID: "p", parentDirectory: directory, agent: { name: "x" }, prompt: "a", modelKey: "m" })
+    await manager.flush()
+    const before = await store.read("p")
+    expect(before.tasks.map((task) => task.status)).toEqual(["starting"])
+
+    // when
+    await manager.dispose()
+    gate.resolve()
+    await withTimeout(decision.ready, 2000, "the late child binding never finished")
+    await manager.flush()
+
+    // then: the late binding never reaches the store, so the next instance's
+    // restored record is not overwritten by a disposed one
+    const after = await store.read("p")
+    expect(after.tasks.map((task) => [task.taskId, task.status])).toEqual([["t1", "starting"]])
   })
 })
 

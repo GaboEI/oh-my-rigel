@@ -65,6 +65,7 @@ import { createSessionStateRegistry } from "./rigel-v2-native-session-state.mjs"
 import { createKeywordState } from "./rigel-v2-keyword-state.mjs"
 import { createBackgroundManager } from "./rigel-v2-background-manager.mjs"
 import { getStoppedSessionErrorInfo } from "./rigel-v2-background-stopped.mjs"
+import { createRestoredChildProbe } from "./rigel-v2-native-background-probe.mjs"
 import { writeStopMarker } from "./rigel-v2-background-marker.mjs"
 import { createFileBackgroundState, createStorageBackgroundState } from "./rigel-v2-background-state.mjs"
 // Single flow-rule import point. `createFlowRules` rebuilds the ordered
@@ -1375,6 +1376,18 @@ export default {
       // A restored legacy parent state (written before `parentDirectory` existed)
       // has no project of its own; resolve it from the session rather than ever
       // assuming this instance's location. An unresolved parent gets no marker.
+      // Liveness classification for restored holders. The manager reads this
+      // from its factory options, so it must be injected here, not into restore().
+      probeChild: createRestoredChildProbe({
+        readStatus: createSessionStatusReader(context, {
+          logger: (line) => console.error(`[oh-my-rigel] ${line}`),
+        }),
+        getSession: (sessionID) => context.session.get({ sessionID }),
+        readContext: (sessionID) => context.session.context({ sessionID }),
+        report: (error, info) => console.error(
+          `[oh-my-rigel] Native V2 background probe failed: session=${info?.sessionID ?? "unknown"}; ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      }),
       resolveParentDirectory: (parentSessionID) => resolveCallingSessionDirectory(context, parentSessionID),
       // Admission-before-spawn: the manager decides whether a request may spend a
       // concurrency slot and only then calls this to create/prompt the child. A
