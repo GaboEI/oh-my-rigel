@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**`exclude_models` now keeps a model out of every native V2 resolution chain, including an explicit `omo.jsonc` pin.** The layer-unioned wildcard, case-insensitive list is honored by category, agent, fallback, explicit-pin and background respawn selection so an excluded model is skipped and the next available rung wins, and `rigel-v2 doctor --models` (also with `--json`) prints each category and agent chain with every discarded rung and the `exclude_models` reason.
+
 **Skill path expectations are canonical on Windows and the staged senpi bundles match the pinned CI toolchain.** Skill registration now reports the realpath-resolved SKILL.md path on every platform, and the generated bundles were rebuilt with node 24 and bun 1.4.2 so the CI freshness checks pass again.
 
 **Skill MCP environment grants and blocked-skill diagnostics are now wired into the live runtime.** The user-scope `mcp_env_allowlist` is forwarded to skill-embedded MCP processes (empty by default), blocked links are logged through the runtime diagnostic sink, and the `chains.json` data, its seal and the category tests agree with the model-core chain after the GPT-5.6 Sol change.

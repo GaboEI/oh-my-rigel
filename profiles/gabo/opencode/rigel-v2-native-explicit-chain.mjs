@@ -23,7 +23,29 @@
  */
 
 import { categoryChain, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
+import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { normalizeUserChain, normalizeUserChainEntry } from "./rigel-v2-native-categories.mjs"
+
+/** Drop excluded rungs from a normalized `{ providers, model, variant }` chain. */
+export function filterExcludedModelRungs(chain, excludeModels) {
+  if (!Array.isArray(chain) || !Array.isArray(excludeModels) || excludeModels.length === 0) return chain
+  const result = []
+  for (const rung of chain) {
+    if (!rung || typeof rung.model !== "string") {
+      result.push(rung)
+      continue
+    }
+    const providers = Array.isArray(rung.providers) ? rung.providers : []
+    if (providers.length === 0) {
+      if (!isExcludedModel(rung.model, excludeModels)) result.push(rung)
+      continue
+    }
+    const allowed = providers.filter((providerID) => !isExcludedModel(`${providerID}/${rung.model}`, excludeModels))
+    if (allowed.length === 0) continue
+    result.push(allowed.length === providers.length ? rung : { ...rung, providers: allowed })
+  }
+  return result
+}
 
 /** Canonical agent key: lowercase base id, display suffix (" - ...") stripped. */
 export function normalizeAgentOverrideKey(agent) {
@@ -113,13 +135,13 @@ export function categoryFallbackChain(userCategories, name) {
  * any) decides. Always returns an array; an agent with no usable JSON chain
  * returns `[]` (inherit the OpenCode global), never the built-in chain.
  */
-export function resolveEffectiveChain({ descriptor, agent, userCategories, agentOverrides } = {}) {
+export function resolveEffectiveChain({ descriptor, agent, userCategories, agentOverrides, excludeModels } = {}) {
   if (descriptor && typeof descriptor === "object" && typeof descriptor.name === "string") {
     const name = descriptor.name
     const explicit = typeof descriptor.explicit === "boolean" ? descriptor.explicit : categoryIsExplicit(userCategories, name)
     const configured = Array.isArray(descriptor.chain) ? descriptor.chain : categoryFallbackChain(userCategories, name)
-    if (configured) return configured
-    return explicit ? [] : categoryChain(name)
+    if (configured) return filterExcludedModelRungs(configured, excludeModels)
+    return explicit ? [] : filterExcludedModelRungs(categoryChain(name), excludeModels)
   }
   // JSON-only: the effective agent chain is exactly what the user wrote. No
   // entry, or an entry without a model/fallback_models, yields `[]` so the
@@ -127,7 +149,7 @@ export function resolveEffectiveChain({ descriptor, agent, userCategories, agent
   const override = agentOverrideFor(agentOverrides, agent)
   if (override) {
     const configured = normalizeUserChain(override.fallback_models)
-    if (configured) return configured
+    if (configured) return filterExcludedModelRungs(configured, excludeModels)
   }
   return []
 }
@@ -163,7 +185,7 @@ function declaredRung(value) {
  * `fallback_models`); such an entry inherits the OpenCode global. Pure; it never
  * consults the manifest or the built-in canonical chain.
  */
-export function agentOverrideChain(override) {
+export function agentOverrideChain(override, excludeModels) {
   const entry = override && typeof override === "object" && !Array.isArray(override) ? override : undefined
   if (!entry) return []
   const variant = typeof entry.variant === "string" && entry.variant ? entry.variant : undefined
@@ -188,7 +210,7 @@ export function agentOverrideChain(override) {
       if (rung) chain.push(rung)
     }
   }
-  return chain
+  return filterExcludedModelRungs(chain, excludeModels)
 }
 
 /**
@@ -207,8 +229,8 @@ export function agentOverrideChain(override) {
  * cannot be read (not an array), mirroring the setup-time "never fail closed"
  * rule.
  */
-export function resolveAgentDelegationModel(override, availableModels) {
-  const chain = agentOverrideChain(override)
+export function resolveAgentDelegationModel(override, availableModels, excludeModels) {
+  const chain = agentOverrideChain(override, excludeModels)
   if (chain.length === 0) return undefined
   const head = chain[0]
   const headRef = {
@@ -217,5 +239,5 @@ export function resolveAgentDelegationModel(override, availableModels) {
     ...(head.variant ? { variant: head.variant } : {}),
   }
   if (!Array.isArray(availableModels)) return headRef
-  return resolveFallbackModel({ chain, availableModels }) ?? headRef
+  return resolveFallbackModel({ chain, availableModels, excludeModels }) ?? headRef
 }

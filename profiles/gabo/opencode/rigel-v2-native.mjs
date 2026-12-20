@@ -17,7 +17,8 @@ import {
   mergeCategories,
   resolveCategoryFromClients,
 } from "./rigel-v2-native-categories.mjs"
-import { agentOverrideFor, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain } from "./rigel-v2-native-explicit-chain.mjs"
+import { agentOverrideChain, agentOverrideFor, filterExcludedModelRungs, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain } from "./rigel-v2-native-explicit-chain.mjs"
+import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { createNativeNoSisyphusGptEnforcement } from "./rigel-v2-native-no-sisyphus-gpt.mjs"
 import { isHephaestusAgentId } from "./rigel-v2-native-hephaestus.mjs"
 import fs from "node:fs"
@@ -26,7 +27,7 @@ import { homedir } from "node:os"
 import { randomUUID } from "node:crypto"
 import { createNativeContextHook, createNativeModelRequestHook } from "./rigel-v2-native-prompt.mjs"
 import { readSisyphusPromptPlan, SISYPHUS_PROMPT_RECEIPT } from "./rigel-v2-native-sisyphus-prompt.mjs"
-import { resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
+import { categoryChain, modelKey, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
 import { createDirectoryInstructionStore } from "./rigel-v2-directory-instructions.mjs"
 import { createNativeToolResultReminders } from "./rigel-v2-native-reminders.mjs"
 import { applyNativeRecoveryReminder } from "./rigel-v2-native-recovery.mjs"
@@ -141,16 +142,40 @@ export function readUserCategories(context) {
  * when it cannot form one, so a raw model string never reaches a registered
  * agent.
  */
-export function buildExplicitAgentModels(agentOverrides) {
-  return new Map(
-    Object.entries(agentOverrides ?? {})
-      .filter(([, override]) => typeof override?.model === "string" && override.model)
-      .map(([id, override]) => [id, {
-        model: override.model,
-        variant: override.variant,
-        ...(Array.isArray(override.fallback_models) ? { fallback_models: [...override.fallback_models] } : {}),
-      }]),
-  )
+export function buildExplicitAgentModels(agentOverrides, excludeModels) {
+  const explicit = new Map()
+  for (const [id, override] of Object.entries(agentOverrides ?? {})) {
+    if (!(typeof override?.model === "string" && override.model)) continue
+    const entry = {
+      model: override.model,
+      variant: override.variant,
+      ...(Array.isArray(override.fallback_models) ? { fallback_models: [...override.fallback_models] } : {}),
+    }
+    if (!Array.isArray(excludeModels) || excludeModels.length === 0) {
+      explicit.set(id, entry)
+      continue
+    }
+    const chain = agentOverrideChain(entry, excludeModels)
+    if (chain.length === 0) continue
+    const [head, ...rest] = chain
+    const headModel = Array.isArray(head.providers) && head.providers.length > 0
+      ? `${head.providers[0]}/${head.model}`
+      : head.model
+    explicit.set(id, {
+      model: headModel,
+      ...(head.variant ? { variant: head.variant } : {}),
+      ...(rest.length > 0
+        ? {
+          fallback_models: rest.map((rung) => ({
+            ...(Array.isArray(rung.providers) && rung.providers.length > 0 ? { providers: [...rung.providers] } : {}),
+            model: rung.model,
+            ...(rung.variant ? { variant: rung.variant } : {}),
+          })),
+        }
+        : {}),
+    })
+  }
+  return explicit
 }
 
 /**
@@ -408,11 +433,70 @@ function modelKeyString(value) {
  * Exported so the runtime tests pin the derivation without booting the setup
  * closure.
  */
-export function preSpawnModelKey(category, agent, agentOverrides) {
-  if (category?.model) return modelKeyString(category.model)
+export function preSpawnModelKey(category, agent, agentOverrides, excludeModels) {
+  const hasExclusions = Array.isArray(excludeModels) && excludeModels.length > 0
+  if (category?.model) {
+    const key = modelKeyString(category.model)
+    if (!hasExclusions || !isExcludedModel(modelSelector(key), excludeModels)) return key
+    const fallback = filterExcludedModelRungs(category.fallbackChain, excludeModels)
+    const first = Array.isArray(fallback) ? fallback[0] : undefined
+    if (first) {
+      return Array.isArray(first.providers) && first.providers.length > 0
+        ? `${first.providers[0]}/${first.model}`
+        : first.model
+    }
+  }
   const override = agentOverrideFor(agentOverrides, agent?.id ?? agent?.name)
-  if (typeof override?.model === "string" && override.model) return modelKeyString(override.model)
+  if (typeof override?.model === "string" && override.model) {
+    if (!hasExclusions) return modelKeyString(override.model)
+    const chain = agentOverrideChain(override, excludeModels)
+    const head = chain[0]
+    if (!head) return ""
+    return Array.isArray(head.providers) && head.providers.length > 0
+      ? `${head.providers[0]}/${head.model}`
+      : head.model
+  }
   return ""
+}
+
+/** Convert a model ref/string into the normalized `provider/model` matcher selector. */
+function modelSelector(value) {
+  const key = modelKeyString(value)
+  if (!key) return ""
+  const parsed = parseModel(key)
+  if (parsed?.providerID) return `${parsed.providerID}/${parsed.id}`
+  return parsed?.id ?? key
+}
+
+function isModelExcluded(value, excludeModels) {
+  return Array.isArray(excludeModels) && excludeModels.length > 0 && isExcludedModel(modelSelector(value), excludeModels)
+}
+
+function filterModelInventory(rows, excludeModels) {
+  if (!Array.isArray(rows) || !Array.isArray(excludeModels) || excludeModels.length === 0) return rows
+  return rows.filter((row) => {
+    const key = modelKey(row)
+    return key === undefined || !isExcludedModel(key, excludeModels)
+  })
+}
+
+function filterModelListResult(result, excludeModels) {
+  const rows = Array.isArray(result) ? result : result?.data
+  if (!Array.isArray(rows)) return result
+  const filtered = filterModelInventory(rows, excludeModels)
+  return Array.isArray(result) ? filtered : { ...result, data: filtered }
+}
+
+/** Wrap a V2 client so category resolution never sees an excluded inventory row. */
+function withExcludedModelClient(client, excludeModels) {
+  if (!client || !Array.isArray(excludeModels) || excludeModels.length === 0) return client
+  const api = client.v2?.model ?? client.model
+  if (!api || typeof api.list !== "function") return client
+  const wrapped = { ...api, list: async (input) => filterModelListResult(await api.list(input), excludeModels) }
+  if (client.v2?.model) {
+    return Object.assign(Object.create(client), { v2: { ...client.v2, model: wrapped } })
+  }
+  return Object.assign(Object.create(client), { model: wrapped })
 }
 
 /** The tool result for a background request that was queued instead of started. */
@@ -629,6 +713,9 @@ export default {
     if (liveOverridesSource.state === "error") {
       console.error(`[oh-my-rigel] Native V2 live config unreadable (${liveOverridesSource.reason ?? "unknown"}); per-agent model pins ignored until it parses (no stale-pin revival)`)
     }
+    const excludeModels = liveOverridesSource.state === "loaded" && Array.isArray(liveOverridesSource.exclude_models)
+      ? liveOverridesSource.exclude_models.filter((entry) => typeof entry === "string")
+      : []
     const agentOverrides = resolveAuthoritativeAgentOverrides({ live: liveOverridesSource })
     // Category JSON routing: the live `~/.omo/omo.jsonc` is the SINGLE runtime
     // truth for categories. When it is loaded its `categories` block is
@@ -704,10 +791,10 @@ export default {
       // an agent with no JSON model registers with NO model (inherits the
       // OpenCode global). No canonical-chain substitution.
       chainFallback: false,
-      listModels: () => listV2ModelsFromClients([context, context?.client], location),
+      listModels: async () => filterModelInventory(await listV2ModelsFromClients([context, context?.client], location), excludeModels),
       // The user's pinned agent models, read from the LIVE `~/.omo/omo.jsonc`
       // only. The proactive resolver keeps that model instead of overwriting it.
-      explicitAgentModels: buildExplicitAgentModels(agentOverrides),
+      explicitAgentModels: buildExplicitAgentModels(agentOverrides, excludeModels),
       // V1 `disabled_agents`: a disabled agent is never registered, so a switch
       // onto it is impossible.
       disabledAgents: disabledLists.agents,
@@ -937,7 +1024,7 @@ export default {
     let inventoryFailureLogged = false
     const readAvailableModels = async () => {
       try {
-        return await listV2ModelsFromClients([context, context?.client], location)
+        return filterModelInventory(await listV2ModelsFromClients([context, context?.client], location), excludeModels)
       } catch (error) {
         if (!inventoryFailureLogged) {
           inventoryFailureLogged = true
@@ -946,6 +1033,29 @@ export default {
         return undefined
       }
     }
+    // Resolve a category against an exclusion-filtered inventory so a pinned
+    // model that `exclude_models` keeps out is treated as unavailable and the
+    // next configured rung can win. A single legacy `model` pin with
+    // `fallback_models` is promoted into the candidate chain for this call.
+    const resolveCategoryForChild = async (clients, categoryName) => {
+      const list = (Array.isArray(clients) ? clients : [clients]).filter(Boolean)
+      const active = excludeModels.length > 0 ? list.map((client) => withExcludedModelClient(client, excludeModels)) : list
+      const name = String(categoryName ?? "").trim()
+      const userConfig = userCategories && typeof userCategories === "object" ? userCategories[name] : undefined
+      const pin = typeof userConfig?.model === "string" && userConfig.model.trim() ? userConfig.model.trim() : undefined
+      const hasModels = Array.isArray(userConfig?.models) && userConfig.models.length > 0
+      const fallbacks = Array.isArray(userConfig?.fallback_models) ? userConfig.fallback_models : []
+      if (pin !== undefined && !hasModels && fallbacks.length > 0 && isExcludedModel(modelSelector(pin), excludeModels)) {
+        const transformed = {
+          ...(userCategories && typeof userCategories === "object" ? userCategories : {}),
+          [name]: { ...userConfig, model: undefined, models: fallbacks },
+        }
+        const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: transformed })
+        return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels) }
+      }
+      const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories })
+      return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels) }
+    }
     // The model a DELEGATED CHILD starts on. A category delegation uses the
     // category's already inventory-resolved model. A named-agent delegation walks
     // the agent's JSON ordered chain (`agents.<id>.model` + `.fallback_models`)
@@ -953,10 +1063,21 @@ export default {
     // ABSENT or deliberately EMPTY agent entry inherits the OpenCode global; a
     // configured but unreachable chain keeps its head and fails AS CONFIGURED,
     // never silently on the global. The manifest is never consulted for models.
-    const resolveDelegationModel = async (category, agent) => {
-      if (category?.model) return category.model
+    const resolveDelegationModel = async (category, agent, requestedModel) => {
+      if (requestedModel !== undefined && requestedModel !== null && requestedModel !== "" && !isModelExcluded(requestedModel, excludeModels)) {
+        return requestedModel
+      }
+      if (category?.model) {
+        if (!isModelExcluded(category.model, excludeModels)) return category.model
+        const availableModels = await readAvailableModels()
+        const chain = Array.isArray(category.fallbackChain) && category.fallbackChain.length > 0
+          ? category.fallbackChain
+          : (categoryChain(category.name) ?? [])
+        const next = resolveFallbackModel({ chain, availableModels, excludeModels })
+        if (next) return next
+      }
       const override = agentOverrideFor(agentOverrides, agent?.id ?? agent?.name)
-      return resolveAgentDelegationModel(override, await readAvailableModels())
+      return resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels)
     }
     // Upstream 5a9bb74a4: the EFFECTIVE chain for a session. An explicit user
     // model (category or agent) yields ONLY the user's `fallback_models` (empty
@@ -967,6 +1088,7 @@ export default {
       agent,
       userCategories,
       agentOverrides,
+      excludeModels,
     })
     const resolveNativeModel = async ({ sessionID, agent, model, sameProviderAs }) => {
       if (!sessionID || typeof model !== "string" || !model.trim()) return undefined
@@ -984,7 +1106,7 @@ export default {
       if (state.attempts >= chain.length) return undefined
       // A reactive failure already selected the next step; honour it directly
       // so the rewrite does not depend on the model V2 happens to resend.
-      if (state.nextModel?.id && !state.failedModels.has(state.nextModel.id)) {
+      if (state.nextModel?.id && !state.failedModels.has(state.nextModel.id) && !isModelExcluded(state.nextModel, excludeModels)) {
         const next = state.nextModel
         state.nextModel = undefined
         if (next.id !== model) {
@@ -994,7 +1116,7 @@ export default {
       }
       const availableModels = await readAvailableModels()
       if (!availableModels) return undefined
-      const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs })
+      const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs, excludeModels })
       if (resolved?.id && resolved.id !== model) {
         console.error(`[oh-my-rigel] Native V2 model fallback: session=${sessionID}; agent=${agent ?? "unknown"}; from=${model}; to=${resolved.id}; attempts=${state.attempts}/${chain.length}`)
       }
@@ -1023,7 +1145,7 @@ export default {
       // rung on another provider is a real fallback here, not a misroute.
       // `sameProviderAs` is deliberately omitted for this path.
       const next = availableModels
-        ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels: state.failedModels })
+        ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels: state.failedModels, excludeModels })
         : undefined
       state.nextModel = next
       console.error(`[oh-my-rigel] Native V2 reactive model fallback: session=${sessionID}; failed=${state.model ?? "unknown"}; attempts=${state.attempts}/${chain.length}; next=${next?.id ?? "none"}`)
@@ -1065,7 +1187,7 @@ export default {
       if (!Array.isArray(chain) || chain.length === 0) return
       const state = sessionFallback.get(sessionID) ?? { chain, failedModels: new Set(), attempts: 0 }
       state.chain = chain
-      if (typeof model?.id === "string" && model.id) state.model = model.id
+      if (typeof model?.id === "string" && model.id && !isModelExcluded(model, excludeModels)) state.model = model.id
       if (typeof agent === "string" && agent) state.agent = agent
       if (typeof model?.providerID === "string" && model.providerID) state.providerID = model.providerID
       sessionFallback.set(sessionID, state)
@@ -1206,7 +1328,7 @@ export default {
           const clients = [context, context.client]
           const agents = await listCallableAgentsFromClients(clients, location)
           const category = assignment.category
-            ? await resolveCategoryFromClients(clients, location, assignment.category, { userCategories })
+            ? await resolveCategoryForChild(clients, assignment.category)
             : undefined
           const agent = category
             ? resolveNamedAgent(agents, "Sisyphus-Junior")
@@ -1225,7 +1347,7 @@ export default {
             agent,
             prompt: category ? categoryTaskPrompt(assignment.prompt, category) : assignment.prompt,
             background: true,
-            model: assignment.model ?? await resolveDelegationModel(category, agent),
+            model: await resolveDelegationModel(category, agent, assignment.model),
             ...(leadSessionID ? { parentSessionID: leadSessionID } : {}),
             onChildSession: async (sessionID, child) => {
               teamMemberSessionIDs.add(sessionID)
@@ -1420,6 +1542,20 @@ export default {
       // queued request is never created; it starts here when a slot frees.
       startChild: async (descriptor, onSession) => {
         const clients = [context, context.client].filter(Boolean)
+        let startModel = descriptor.modelRef
+        let startCategory = descriptor.category
+        const missingRestoredModel = (startModel === undefined || startModel === null || startModel === "")
+          && typeof descriptor.modelKey === "string"
+          && descriptor.modelKey.length > 0
+          && isExcludedModel(descriptor.modelKey, excludeModels)
+        if ((startModel !== undefined && startModel !== null && startModel !== "" && isModelExcluded(startModel, excludeModels)) || missingRestoredModel) {
+          if (descriptor.route === "category" && typeof descriptor.category?.name === "string") {
+            startCategory = await resolveCategoryForChild(clients, descriptor.category.name)
+            startModel = await resolveDelegationModel(startCategory, descriptor.agent)
+          } else {
+            startModel = await resolveDelegationModel(undefined, descriptor.agent)
+          }
+        }
         const run = async (client) => {
           if (descriptor.route === "resume" && typeof descriptor.sessionID === "string") {
             const resumed = await resumeDelegatedSession({ client, sessionID: descriptor.sessionID, prompt: `<rigel-task-id>${descriptor.taskId}</rigel-task-id>\n\n${descriptor.prompt}`, background: true })
@@ -1432,16 +1568,16 @@ export default {
             agent: descriptor.agent,
             prompt: `<rigel-task-id>${descriptor.taskId}</rigel-task-id>\n\n${descriptor.prompt}`,
             background: true,
-            model: descriptor.modelRef,
+            model: startModel,
             parentSessionID: descriptor.parentSessionID,
             onChildSession: (sessionID, child) => {
               onSession(sessionID, child?.model)
               childSessionIDs.add(sessionID)
-              if (descriptor.category) {
+              if (startCategory) {
                 categoryChildSessions.set(sessionID, {
-                  name: descriptor.category.name,
-                  explicit: descriptor.category.explicit,
-                  chain: descriptor.category.fallbackChain,
+                  name: startCategory.name,
+                  explicit: startCategory.explicit,
+                  chain: startCategory.fallbackChain,
                 })
               }
               seedChildFallback(sessionID, child)
@@ -2017,7 +2153,7 @@ export default {
           }
           const agents = await listCallableAgentsFromClients(clients, location)
           const category = input.category
-            ? await resolveCategoryFromClients(clients, location, input.category, { userCategories })
+            ? await resolveCategoryForChild(clients, input.category)
             : undefined
           const agent = category
             ? resolveNamedAgent(agents, "Sisyphus-Junior")
@@ -2058,7 +2194,7 @@ export default {
             category,
             subagentType: input.subagent_type,
             model: await resolveDelegationModel(category, agent),
-            modelKey: preSpawnModelKey(category, agent, agentOverrides),
+            modelKey: preSpawnModelKey(category, agent, agentOverrides, excludeModels),
             prompt: effectivePrompt,
             loadSkills: requestedSkills,
           })

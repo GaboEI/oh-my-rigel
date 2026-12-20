@@ -67,7 +67,7 @@ export const NATIVE_DEFAULT_MODE_DEFAULTS = Object.freeze({
 const LAYER_KEYS = new Set([
   "formatOnMutation", "gateway", "$schema", "categories", "agents", "git_master", "disabled_mcps", "mcp_env_allowlist",
   "task", "teams", "models", "model_profiles", "model_profile", "memory",
-  "telemetry", "computer", "disabled_skills", "openclaw", "[opencode]", "[native]", "[senpi]",
+  "telemetry", "computer", "disabled_skills", "exclude_models", "openclaw", "[opencode]", "[native]", "[senpi]",
   "[codex]", "[omo]", "profiles", "_migrations", "legacy_migrations",
 ])
 // Block keys of OmoConfigLayerSchema / OmoConfigProfileSchema.
@@ -75,17 +75,17 @@ const HARNESS_BLOCK_KEYS = new Set(["[opencode]", "[native]", "[senpi]", "[codex
 // Keys omo-config-chain.ts deliberately drops from the plugin base view.
 const NON_PLUGIN_FIELDS = new Set(["legacy_migrations", "models", "task", "teams"])
 // Known keys of OmoConfigProfileSchema, reduced to the ones this resolver reads.
-const PROFILE_KEYS = new Set(["categories", "disabled_skills", "openclaw", "[opencode]", "[native]", "[senpi]", "[codex]"])
+const PROFILE_KEYS = new Set(["categories", "disabled_skills", "exclude_models", "openclaw", "[opencode]", "[native]", "[senpi]", "[codex]"])
 
 const TARGET_KEYS = new Set([
   "monitor", "goal", "experimental", "team_mode", "skills", "disabled_tools", "disabled_agents", "disabled_mcps",
-  "disabled_skills", "disabled_commands", "disabled_hooks", "categories", "agents", "ralph_loop", "hashline_edit", "openclaw",
+  "disabled_skills", "exclude_models", "disabled_commands", "disabled_hooks", "categories", "agents", "ralph_loop", "hashline_edit", "openclaw",
   "default_mode",
 ])
 
 const MAX_PROJECT_CONFIG_DIRECTORY_DEPTH = 256
 
-const STRING_ARRAY_KEYS = new Set(["disabled_tools", "disabled_agents", "disabled_skills", "disabled_hooks", "disabled_mcps", "disabled_commands", "mcp_env_allowlist"])
+const STRING_ARRAY_KEYS = new Set(["disabled_tools", "disabled_agents", "disabled_skills", "exclude_models", "disabled_hooks", "disabled_mcps", "disabled_commands", "mcp_env_allowlist"])
 
 // --- Explicit declaration tracking (presence contract) ---
 // A resolved view cannot answer "did a layer write this key?": the validated
@@ -911,6 +911,7 @@ function mergeConfigViews(base, override) {
     disabled_tools: mergeUniqueStrings(base.disabled_tools, override.disabled_tools),
     disabled_agents: mergeUniqueStrings(base.disabled_agents, override.disabled_agents),
     disabled_skills: mergeUniqueStrings(base.disabled_skills, override.disabled_skills),
+    exclude_models: mergeUniqueStrings(base.exclude_models, override.exclude_models),
     disabled_hooks: mergeUniqueStrings(base.disabled_hooks, override.disabled_hooks),
     disabled_commands: mergeUniqueStrings(base.disabled_commands, override.disabled_commands),
     disabled_mcps: mergeUniqueStrings(base.disabled_mcps, override.disabled_mcps),
@@ -1309,6 +1310,10 @@ function buildResolvedConfigView(collected, directory) {
     // `resolveNativeDisabledLists`.
     mcpDisabledScope,
     categories: config.categories ?? {},
+    // Upstream `exclude_models`: a layer-union model denylist (user profile
+    // and/or top level), defaulting to an empty list. Never fabricated from a
+    // project layer alone when no layer authored it.
+    exclude_models: config.exclude_models ?? [],
     // Upstream 5a9bb74a4: the raw user `agents` block, carried so the generator can
     // materialize the per-agent "explicit model" overrides into the manifest.
     agents: config.agents ?? {},
@@ -1494,7 +1499,8 @@ export function readLiveAgentOverridesSource(options = {}) {
   // `~/.omo/omo.jsonc` through this one live-read authority instead of a second
   // parse. A file without a `categories` key yields `{}` (built-ins only), which
   // is identical to the previous behavior.
-  return { state: "loaded", path: userPath, overrides: readAgentOverridesFromConfig(view?.agents), categories: view?.categories }
+  const source = { state: "loaded", path: userPath, overrides: readAgentOverridesFromConfig(view?.agents), categories: view?.categories }
+  return { ...source, exclude_models: view?.exclude_models ?? [] }
 }
 
 /**

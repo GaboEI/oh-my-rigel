@@ -82,6 +82,40 @@ describe("#given the doctor command", () => {
     expect(await doctorCommand.run([], io)).toBe(1)
     expect(io.text()).toContain("SYSTEM: fail")
   })
+
+  test("#when --models is asked #then it prints category and agent chains with exclude_models discard reasons and --json matches", async () => {
+    const home = tempDir("rigel-doctor-models-home-")
+    const config = join(tempDir("rigel-doctor-models-cfg-"), "opencode.json")
+    writeFileSync(config, JSON.stringify({ plugin: ["/opt/rigel/rigel-v2-native"] }, null, 2))
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(join(home, ".omo", "omo.jsonc"), JSON.stringify({
+      exclude_models: ["gpt-5.6-terra"],
+      agents: { explore: { model: "openai/gpt-5.6-terra", fallback_models: ["anthropic/claude-opus-5-5"] } },
+      categories: { quick: { model: "openai/gpt-5.6-terra", fallback_models: ["anthropic/claude-opus-5-5"] } },
+    }, null, 2))
+    mkdirSync(join(home, ".cache", "opencode"), { recursive: true })
+    writeFileSync(join(home, ".cache", "opencode", "models.json"), JSON.stringify([
+      { providerID: "openai", id: "gpt-5.6-terra", enabled: true },
+      { providerID: "anthropic", id: "claude-opus-5-5", enabled: true },
+    ]))
+    const env = { RIGEL_V2_CONFIG: config, XDG_CACHE_HOME: join(home, ".cache") }
+    const healthy = () => ({ status: 0, stdout: "2.0.22\n", stderr: "" })
+    const io = captureIo({ home, env, spawn: healthy })
+    expect(await doctorCommand.run(["--models"], io)).toBe(0)
+    expect(io.text()).toContain("exclude_models: gpt-5.6-terra")
+    expect(io.text()).toContain('excluded by exclude_models "gpt-5.6-terra"')
+    const jsonIo = captureIo({ home, env, spawn: healthy })
+    expect(await doctorCommand.run(["--models", "--json"], jsonIo)).toBe(0)
+    const payload = JSON.parse(jsonIo.text())
+    expect(payload.exclude_models).toEqual(["gpt-5.6-terra"])
+    const quick = payload.categories.find((entry) => entry.name === "quick")
+    expect(quick.status).toBe("resolved")
+    expect(quick.model).toBe("anthropic/claude-opus-5-5")
+    expect(quick.rungs[0]).toMatchObject({ model: "openai/gpt-5.6-terra", state: "excluded", excludedBy: "gpt-5.6-terra" })
+    const explore = payload.agents.find((entry) => entry.name === "explore")
+    expect(explore.status).toBe("resolved")
+    expect(explore.model).toBe("anthropic/claude-opus-5-5")
+  })
 })
 
 describe("#given the install command", () => {

@@ -32,6 +32,8 @@
  * providers. This module does not simulate either boundary; it only resolves.
  */
 
+import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
+
 export const AGENT_MODEL_CHAINS = {
   sisyphus: [
     { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-opus-5-5", variant: "max" },
@@ -304,9 +306,15 @@ function findRungAvailable(entry, availableModels, sameProviderAs) {
  * be returned, the current-model early return is provider-scoped for bare ids,
  * and a chain with no rung on that provider resolves to undefined.
  */
-export function resolveFallbackModel({ chain, availableModels, currentModel, failedModels, sameProviderAs } = {}) {
+export function resolveFallbackModel({ chain, availableModels, currentModel, failedModels, sameProviderAs, excludeModels } = {}) {
   const failed = failedKeys(failedModels)
-  const rows = Array.isArray(availableModels) ? availableModels : []
+  const rawRows = Array.isArray(availableModels) ? availableModels : []
+  const rows = Array.isArray(excludeModels) && excludeModels.length > 0
+    ? rawRows.filter((row) => {
+      const key = modelKey(row)
+      return key === undefined || !isExcludedModel(key, excludeModels)
+    })
+    : rawRows
   const constraint = typeof sameProviderAs === "string" && sameProviderAs ? sameProviderAs : undefined
   if (currentModel !== undefined && currentModel !== null && currentModel !== "") {
     const normalized = parseModel(currentModel)
