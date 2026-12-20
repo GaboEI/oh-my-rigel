@@ -338,7 +338,7 @@ function createEventStream() {
  * `tool.transform` capture of every registered definition by name, and a
  * `session.prompt` recorder for continuation observations.
  */
-function createRuntimeHarness({ storage, directory, todos } = {}) {
+function createRuntimeHarness({ storage, directory, todos, messages = SESSION_MESSAGES } = {}) {
   const added = new Map()
   const sessionHooks = new Map()
   const promptCalls = []
@@ -354,7 +354,7 @@ function createRuntimeHarness({ storage, directory, todos } = {}) {
         return { dispose() {} }
       },
       get: async ({ sessionID }) => ({ data: sessionID === SESSION ? { id: sessionID } : undefined }),
-      context: async ({ sessionID }) => ({ data: sessionID === SESSION ? SESSION_MESSAGES : [] }),
+      context: async ({ sessionID }) => ({ data: sessionID === SESSION ? messages : [] }),
       create: async () => ({ data: { id: "ses_child" } }),
       prompt: async (input) => {
         promptCalls.push(input)
@@ -659,13 +659,29 @@ async function runExperiment4(plugin, temporary) {
   {
     const storage = memoryStorage({ [TODO_KEY]: todoEnvelope([trackedTodo("c-1", "pending", "Continue me")]) })
     const directory = fs.mkdtempSync(path.join(temporary, "e4a-"))
-    const harness = createRuntimeHarness({ storage, directory })
+    const positiveStopMessages = [
+      ...SESSION_MESSAGES,
+      { type: "assistant", finish: "tool-calls", content: [{ type: "tool", tool: "read", state: { status: "completed" } }] },
+    ]
+    const harness = createRuntimeHarness({ storage, directory, messages: positiveStopMessages })
     const dispose = await plugin.setup(harness.context)
     await pushIdle(harness.events)
     await pushIdle(harness.events)
     const injections = harness.promptCalls.filter((call) => String(call?.text ?? "").includes(CONTINUATION_PROMPT_MARKER))
     checks.push({ name: "exactly one continuation is queued despite duplicate idle events", ok: injections.length === 1, detail: `injections=${injections.length}` })
     checks.push(check("the queued continuation targets the idle session that owns the tracked todo", injections[0]?.sessionID === SESSION && String(injections[0]?.text).includes("Continue me")))
+    await dispose()
+  }
+
+  {
+    const storage = memoryStorage({ [TODO_KEY]: todoEnvelope([trackedTodo("c-2", "pending", "Waiting for maintainer")]) })
+    const directory = fs.mkdtempSync(path.join(temporary, "e4a-negative-"))
+    const harness = createRuntimeHarness({ storage, directory })
+    const dispose = await plugin.setup(harness.context)
+    await pushIdle(harness.events)
+    await pushIdle(harness.events)
+    const injections = harness.promptCalls.filter((call) => String(call?.text ?? "").includes(CONTINUATION_PROMPT_MARKER))
+    checks.push({ name: "no continuation on idle alone without a positive stop signal", ok: injections.length === 0, detail: `injections=${injections.length}` })
     await dispose()
   }
 
@@ -766,7 +782,7 @@ function runSelfTestWrapper() {
     for (const dir of ["home", "config", "data", "state", "cache", "goal-state"]) {
       fs.mkdirSync(path.join(sandbox, dir), { recursive: true, mode: 0o700 })
     }
-    const env = buildIsolatedV2Env({ sandbox })
+    const env = buildIsolatedV2Env({ sandbox, extra: { RIGEL_TODO_CONTINUATION_COUNTDOWN_MS: "0" } })
     const child = childProcess.spawnSync(process.execPath, [SELF_URL, "--self-test-inner"], {
       cwd: sandbox,
       env,
