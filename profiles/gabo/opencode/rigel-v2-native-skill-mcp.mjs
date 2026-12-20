@@ -24,16 +24,19 @@ export const BUILTIN_MCP_TOOL_HINTS = {
   grep_app: ["grep_app_searchGitHub"],
 }
 
-// Mirrors `env-cleaner.ts`: the blacklist applies only to inherited ambient
-// vars; skill-declared env entries pass through so a server can receive its
-// configured credentials.
-export const EXCLUDED_ENV_PATTERNS = [
-  /^NPM_CONFIG_/i, /^YARN_/i, /^PNPM_/i, /^NO_UPDATE_NOTIFIER$/i,
-  /^ANTHROPIC_API_KEY$/i, /^AWS_ACCESS_KEY_ID$/i, /^AWS_SECRET_ACCESS_KEY$/i,
-  /^GOOGLE_APPLICATION_CREDENTIALS$/i, /^GOOGLE_CLOUD_PROJECT$/i, /^GITHUB_TOKEN$/i,
-  /^DATABASE_URL$/i, /^OPENAI_API_KEY$/i, /^AZURE_/i, /^GCP_/i, /^FIREBASE_/i,
-  /^HEROKU_/i, /^DOCKER_AUTH/i, /^KUBECONFIG$/i, /^VAULT_/i,
-  /_KEY$/i, /_SECRET$/i, /_TOKEN$/i, /_PASSWORD$/i, /_CREDENTIAL$/i, /_CREDENTIALS$/i, /_API_KEY$/i,
+// Mirrors `project-env-policy.ts` in V1's skill-mcp-manager: the ambient
+// environment is allowlisted by variable NAME, not blacklisted by pattern, so
+// an unrecognized secret name is withheld by default. Skill-declared env
+// entries and explicitly granted names are passed through so a server can
+// still receive its configured credentials.
+export const SAFE_MCP_ENV_NAMES = [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TMP", "TEMP", "TZ",
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+  "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY",
+  "LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE",
+  "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "SYSTEMROOT",
+  "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES", "PROCESSOR_ARCHITECTURE",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
 ]
 
 const SENSITIVE_PATTERNS = [
@@ -55,11 +58,16 @@ export function redactSensitiveData(input) {
   return result
 }
 
-export function createCleanMcpEnvironment(customEnv = {}, ambientEnv = process.env) {
+export function createCleanMcpEnvironment(customEnv = {}, ambientEnv = process.env, grantedNames = [], platform = process.platform) {
+  const normalize = (name) => platform === "win32" ? name.toUpperCase() : name
+  const allowed = new Set(SAFE_MCP_ENV_NAMES.map(normalize))
+  for (const name of grantedNames ?? []) {
+    if (typeof name === "string" && name.length > 0) allowed.add(normalize(name))
+  }
   const clean = {}
   for (const [key, value] of Object.entries(ambientEnv ?? {})) {
     if (value === undefined) continue
-    if (EXCLUDED_ENV_PATTERNS.some((pattern) => pattern.test(key))) continue
+    if (!allowed.has(normalize(key))) continue
     clean[key] = value
   }
   Object.assign(clean, customEnv ?? {})
@@ -120,7 +128,11 @@ function withCdpEndpoint(config, options) {
   return next
 }
 
-const RPC_TIMEOUT_MS = 20000
+// Mirrors `request-options.ts` / `timeouts.ts` in V1: the timer limit is
+// 2^31-1 ms, and a timeout outside 1..MAX arms an immediate or never-firing
+// timer, so it is rejected. 20s stays the default for servers that set none.
+export const MAX_MCP_TIMEOUT_MS = 2_147_483_647
+export const DEFAULT_MCP_TIMEOUT_MS = 20000
 
 function rpcError(message) {
   const error = new Error(redactSensitiveData(message))
@@ -128,11 +140,26 @@ function rpcError(message) {
   return error
 }
 
+export function resolveRequestTimeoutMs(config) {
+  const timeout = typeof config === "number" ? config : config?.timeout
+  if (typeof timeout !== "number" || !Number.isFinite(timeout)) return undefined
+  return timeout >= 1 && timeout <= MAX_MCP_TIMEOUT_MS ? timeout : undefined
+}
+
+export function resolveMcpTimeoutMs(timeout) {
+  if (timeout === undefined) return DEFAULT_MCP_TIMEOUT_MS
+  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 1 || timeout > MAX_MCP_TIMEOUT_MS) {
+    throw rpcError(`Invalid MCP timeout: ${String(timeout)} (expected milliseconds in 1..${MAX_MCP_TIMEOUT_MS})`)
+  }
+  return timeout
+}
+
 // A real MCP JSON-RPC 2.0 client over newline-delimited stdio.
-export function createStdioMcpClient({ command, args = [], env, cwd }) {
+export function createStdioMcpClient({ command, args = [], env, cwd, timeout, grantedNames = [] }) {
+  const requestTimeoutMs = resolveMcpTimeoutMs(timeout)
   const child = spawn(command, args, {
     cwd,
-    env: createCleanMcpEnvironment(env),
+    env: createCleanMcpEnvironment(env, process.env, grantedNames),
     stdio: ["pipe", "pipe", "pipe"],
   })
   let buffer = ""
@@ -189,7 +216,7 @@ export function createStdioMcpClient({ command, args = [], env, cwd }) {
       const timer = setTimeout(() => {
         pending.delete(id)
         reject(rpcError(`MCP request timed out: ${method}`))
-      }, RPC_TIMEOUT_MS)
+      }, requestTimeoutMs)
       pending.set(id, {
         resolve: (value) => { clearTimeout(timer); resolve(value) },
         reject: (error) => { clearTimeout(timer); reject(error) },
@@ -228,30 +255,52 @@ export function createStdioMcpClient({ command, args = [], env, cwd }) {
 // A real MCP JSON-RPC 2.0 client over Streamable HTTP. Accepts either a plain
 // JSON response or an SSE (`text/event-stream`) body, and carries the
 // `mcp-session-id` header across requests when the server issues one.
-export function createHttpMcpClient({ url, headers = {}, fetchImpl = fetch }) {
+export function createHttpMcpClient({ url, headers = {}, fetchImpl = fetch, timeout }) {
+  const requestTimeoutMs = resolveMcpTimeoutMs(timeout)
   let sessionID = null
   let protocolVersion = "2024-11-05"
   const baseHeaders = { accept: "application/json, text/event-stream", "content-type": "application/json", ...headers }
 
   async function post(payload) {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: sessionID ? { ...baseHeaders, "mcp-session-id": sessionID } : baseHeaders,
-      body: JSON.stringify(payload),
+    const controller = new AbortController()
+    let timer
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(rpcError(`MCP request timed out: ${payload.method ?? "notification"}`))
+        controller.abort()
+      }, requestTimeoutMs)
     })
-    const issued = response.headers?.get?.("mcp-session-id")
-    if (issued) sessionID = issued
-    if (response.status === 202 || response.status === 204) return null
-    if (!response.ok) throw rpcError(`MCP HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`)
-    const contentType = response.headers?.get?.("content-type") ?? ""
-    const body = await response.text()
-    if (!body.trim()) return null
-    if (contentType.includes("text/event-stream")) {
-      const dataLines = body.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean)
-      const messages = dataLines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
-      return messages.find((message) => message.id === payload.id) ?? messages.at(-1) ?? null
+    const work = (async () => {
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers: sessionID ? { ...baseHeaders, "mcp-session-id": sessionID } : baseHeaders,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      })
+      const issued = response.headers?.get?.("mcp-session-id")
+      if (issued) sessionID = issued
+      if (response.status === 202 || response.status === 204) return null
+      if (!response.ok) throw rpcError(`MCP HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`)
+      const contentType = response.headers?.get?.("content-type") ?? ""
+      const body = await response.text()
+      if (!body.trim()) return null
+      if (contentType.includes("text/event-stream")) {
+        const dataLines = body.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean)
+        const messages = dataLines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
+        return messages.find((message) => message.id === payload.id) ?? messages.at(-1) ?? null
+      }
+      try { return JSON.parse(body) } catch { return null }
+    })()
+    try {
+      return await Promise.race([work, timeoutPromise])
+    } catch (error) {
+      if (controller.signal.aborted && !(error instanceof Error && error.name === "SkillMcpError")) {
+        throw rpcError(`MCP request timed out: ${payload.method ?? "notification"}`)
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
     }
-    try { return JSON.parse(body) } catch { return null }
   }
 
   async function request(method, params) {
@@ -283,13 +332,17 @@ export function createHttpMcpClient({ url, headers = {}, fetchImpl = fetch }) {
 
 // Per-session manager. Key is `${sessionID}:${skillName}:${serverName}`, so the
 // same skill loaded in two sessions never shares an MCP client.
-export function createSkillMcpManager({ createClient, fetchImpl, storage } = {}) {
+export function createSkillMcpManager({ createClient, fetchImpl, storage, envGrants } = {}) {
   const clients = new Map()
   const pending = new Map()
-  const clientFactory = createClient ?? ((config, options) => {
+  const clientFactory = createClient ?? ((config, options, info) => {
     const resolved = withCdpEndpoint(config, options)
     const type = getConnectionType(config)
-    if (type === "stdio") return createStdioMcpClient({ command: resolved.command, args: resolved.args ?? [], env: resolved.env, cwd: resolved.cwd })
+    const timeout = resolveMcpTimeoutMs(resolved.timeout)
+    const grantedNames = typeof envGrants === "function" ? envGrants(info) : Array.isArray(envGrants) ? envGrants : []
+    if (type === "stdio") {
+      return createStdioMcpClient({ command: resolved.command, args: resolved.args ?? [], env: resolved.env, cwd: resolved.cwd, timeout, grantedNames })
+    }
     if (type === "http") {
       // OAuth-configured HTTP servers get the full manager-side OAuth client
       // (PKCE + DCR + step-up); plain HTTP servers keep the unauthenticated
@@ -297,16 +350,16 @@ export function createSkillMcpManager({ createClient, fetchImpl, storage } = {})
       if (isOAuthConfigured(resolved)) {
         return createOAuthHttpMcpClient({ url: resolved.url, oauth: resolved.oauth, headers: resolved.headers, fetchImpl, storage })
       }
-      return createHttpMcpClient({ url: resolved.url, headers: resolved.headers, fetchImpl })
+      return createHttpMcpClient({ url: resolved.url, headers: resolved.headers, fetchImpl, timeout })
     }
     throw rpcError("Unsupported MCP server configuration")
   })
 
-  async function connect(key, config, options) {
+  async function connect(key, config, options, info) {
     if (clients.has(key)) return clients.get(key).client
     if (pending.has(key)) return await pending.get(key)
     const promise = (async () => {
-      const client = clientFactory(config, options)
+      const client = clientFactory(config, options, info)
       await client.initialize()
       clients.set(key, { client, lastUsedAt: Date.now() })
       pending.delete(key)
@@ -329,7 +382,7 @@ export function createSkillMcpManager({ createClient, fetchImpl, storage } = {})
     let lastError
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const client = await connect(key, config, options)
+        const client = await connect(key, config, options, info)
         const result = await operation(client)
         touch(key)
         return result
