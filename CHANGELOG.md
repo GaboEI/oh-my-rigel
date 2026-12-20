@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**Skill path expectations are canonical on Windows and the staged senpi bundles match the pinned CI toolchain.** Skill registration now reports the realpath-resolved SKILL.md path on every platform, and the generated bundles were rebuilt with node 24 and bun 1.4.2 so the CI freshness checks pass again.
+
 **Skill MCP environment grants and blocked-skill diagnostics are now wired into the live runtime.** The user-scope `mcp_env_allowlist` is forwarded to skill-embedded MCP processes (empty by default), blocked links are logged through the runtime diagnostic sink, and the `chains.json` data, its seal and the category tests agree with the model-core chain after the GPT-5.6 Sol change.
 
 **Project-scoped skills can no longer read outside their project, and skill MCP servers no longer inherit ambient secrets.** A symlinked skill whose target resolves outside the project root is rejected with a `skill-link-blocked` diagnostic and a pinned read protects against symlink swaps. MCP processes now receive an allowlist of environment variable names instead of the full ambient environment, and MCP requests honour a validated per-request timeout on both stdio and HTTP transports.
