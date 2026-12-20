@@ -283,6 +283,22 @@ function reportRuleFailure(phase, failure) {
   console.error(`[oh-my-rigel] Native V2 ${phase} rule failed; chain continues: rule=${failure?.name}; ${message}`)
 }
 
+/**
+ * Report one skill discovery diagnostic through the runtime log. A blocked
+ * project link or an unreadable skill file is reported instead of silently
+ * dropping out of the skill inventory; logging must never interrupt setup.
+ */
+function reportSkillDiagnostic(diagnostic) {
+  try {
+    const category = typeof diagnostic?.category === "string" && diagnostic.category ? diagnostic.category : "skill"
+    const skillPath = typeof diagnostic?.path === "string" && diagnostic.path ? diagnostic.path : "unknown"
+    const message = typeof diagnostic?.message === "string" ? diagnostic.message : ""
+    console.error(`[oh-my-rigel] Native V2 ${category}: path=${skillPath}${message ? `; ${message}` : ""}`)
+  } catch {
+    // Diagnostics are best effort and must never break skill discovery.
+  }
+}
+
 function safeTaskPresentationLine(value, limit = 240) {
   return String(value ?? "")
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
@@ -794,6 +810,8 @@ export default {
         // declared one), so a skill named only in the LIVE config never reaches
         // the registry it would otherwise be served and injected from.
         disabledSkills: disabledLists.skills,
+        // Surface blocked project links and load failures through the runtime log.
+        onDiagnostic: reportSkillDiagnostic,
       })
       : { skills: [], registered: [], dispose: undefined }
     // Runtime host-skill source (V1 runtime-skill-resolver parity): skills that
@@ -806,7 +824,10 @@ export default {
       disabledSkills: disabledLists.skills,
       contract: { env: process.env, userCategories },
     })
-    const skillMcpManager = createSkillMcpManager({ storage: context?.storage })
+    // Forward the same fail-closed user-scope env grant list the tier-2 `.mcp.json`
+    // loader reads to skill-embedded MCP processes; empty by default, so no ambient
+    // environment variable reaches a skill server unless the user granted it.
+    const skillMcpManager = createSkillMcpManager({ storage: context?.storage, envGrants: mcpEnvAllowlist })
     const skillMcpRegistration = await registerSkillMcpServers(context, skillRegistry.skills)
     // Tier-2 Claude Code MCP loader (correction H5): project/user .mcp.json
     // declarations through ctx.mcp.transform, with the V1 env-allowlist rule.

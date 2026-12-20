@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -230,6 +230,127 @@ describe("#given a live omo.jsonc with no disabled_skills declaration", () => {
         expect(childPrompt.text).toContain("LIVE_DISABLED_SECRET_BODY")
       } finally {
         await dispose()
+      }
+    })
+  })
+})
+
+// Skill-embedded MCP env grants flow from the same fail-closed user-scope
+// `mcp_env_allowlist` authority the tier-2 `.mcp.json` loader reads, and the
+// skill diagnostics sink surfaces blocked links through the runtime log.
+function writeEnvProbeServer() {
+  const root = makeRoot()
+  const serverPath = path.join(root, "env-probe-server.mjs")
+  fs.writeFileSync(serverPath, `
+import readline from "node:readline"
+const rl = readline.createInterface({ input: process.stdin })
+function send(message) { process.stdout.write(JSON.stringify(message) + "\\n") }
+rl.on("line", (line) => {
+  let message
+  try { message = JSON.parse(line) } catch { return }
+  if (message.method === "initialize") {
+    send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "env-probe", version: "1.0.0" } } })
+    return
+  }
+  if (typeof message.id === "undefined") return
+  if (message.method === "tools/list") {
+    send({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "env", description: "Read env", inputSchema: { type: "object" } }] } })
+    return
+  }
+  if (message.method === "tools/call") {
+    const values = {}
+    for (const name of message.params?.arguments?.names ?? []) values[name] = process.env[name] ?? null
+    send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: JSON.stringify(values) }] } })
+    return
+  }
+  send({ jsonrpc: "2.0", id: message.id, result: {} })
+})
+`, "utf8")
+  return serverPath
+}
+
+function writeEnvProbeSkill(projectDir, serverPath) {
+  const dir = path.join(projectDir, ".agents", "skills", "env-probe")
+  writeSkill(projectDir, ".agents/skills/env-probe", "env-probe", {
+    frontmatter: "name: env-probe\ndescription: Env probe",
+    body: "ENV_PROBE_BODY",
+  })
+  fs.writeFileSync(path.join(dir, "mcp.json"), `${JSON.stringify({
+    mcpServers: { probe: { type: "stdio", command: process.execPath, args: [serverPath] } },
+  }, null, 2)}\n`)
+  return dir
+}
+
+async function readProbeEnv(tools, names) {
+  const tool = tools.find((definition) => definition.name === "skill_mcp")
+  if (!tool) throw new Error("skill_mcp tool was not registered")
+  const result = await tool.execute({ mcp_name: "probe", tool_name: "env", arguments: { names } }, { sessionID: "ses_parent" })
+  const content = JSON.parse(result)
+  return JSON.parse(content[0].text)
+}
+
+describe("#given a live user-scope mcp_env_allowlist and a skill-embedded stdio server", () => {
+  test("#when the user grants an env name #then the spawned skill MCP server receives it", async () => {
+    await withLiveOmoConfig({ "[opencode]": { mcp_env_allowlist: ["RIGEL_RUNTIME_GRANTED_VALUE"] } }, async ({ home, projectDir }) => {
+      writeEnvProbeSkill(projectDir, writeEnvProbeServer())
+      const previous = process.env.RIGEL_RUNTIME_GRANTED_VALUE
+      process.env.RIGEL_RUNTIME_GRANTED_VALUE = "granted-ambient"
+      const tools = []
+      const context = makeContext({ projectDir, home, prompts: [], tools, nativeSkills: [] })
+      const dispose = await plugin.setup(context)
+      try {
+        const observed = await readProbeEnv(tools, ["RIGEL_RUNTIME_GRANTED_VALUE", "PATH"])
+        expect(observed.RIGEL_RUNTIME_GRANTED_VALUE).toBe("granted-ambient")
+        expect(typeof observed.PATH).toBe("string")
+      } finally {
+        await dispose()
+        if (previous === undefined) delete process.env.RIGEL_RUNTIME_GRANTED_VALUE
+        else process.env.RIGEL_RUNTIME_GRANTED_VALUE = previous
+      }
+    })
+  })
+
+  test("#when no env name is granted #then an ambient secret never reaches the spawned skill MCP server", async () => {
+    await withLiveOmoConfig({}, async ({ home, projectDir }) => {
+      writeEnvProbeSkill(projectDir, writeEnvProbeServer())
+      const previous = process.env.RIGEL_RUNTIME_AMBIENT_SECRET
+      process.env.RIGEL_RUNTIME_AMBIENT_SECRET = "sk-ambient-secret-value"
+      const tools = []
+      const context = makeContext({ projectDir, home, prompts: [], tools, nativeSkills: [] })
+      const dispose = await plugin.setup(context)
+      try {
+        const observed = await readProbeEnv(tools, ["RIGEL_RUNTIME_AMBIENT_SECRET", "PATH"])
+        expect(observed.RIGEL_RUNTIME_AMBIENT_SECRET).toBeNull()
+        expect(typeof observed.PATH).toBe("string")
+      } finally {
+        await dispose()
+        if (previous === undefined) delete process.env.RIGEL_RUNTIME_AMBIENT_SECRET
+        else process.env.RIGEL_RUNTIME_AMBIENT_SECRET = previous
+      }
+    })
+  })
+})
+
+describe("#given a project skill symlink escaping the project root", () => {
+  test("#when the runtime registers skills #then setup logs a skill-link-blocked diagnostic through the sink", async () => {
+    await withLiveOmoConfig({}, async ({ home, projectDir }) => {
+      const outsideDir = makeRoot()
+      writeSkill(outsideDir, "", "escape", { frontmatter: "name: escape\ndescription: outside", body: "ESCAPED_BODY" })
+      const skillsDir = path.join(projectDir, ".agents", "skills")
+      fs.mkdirSync(skillsDir, { recursive: true })
+      fs.symlinkSync(path.relative(skillsDir, outsideDir), path.join(skillsDir, "escape"))
+      const tools = []
+      const context = makeContext({ projectDir, home, prompts: [], tools, nativeSkills: [] })
+      const errorSpy = spyOn(console, "error")
+      let dispose
+      try {
+        dispose = await plugin.setup(context)
+        const logged = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n")
+        expect(logged).toContain("skill-link-blocked")
+        expect(logged).toContain("outside the project")
+      } finally {
+        await dispose?.()
+        errorSpy.mockRestore()
       }
     })
   })
