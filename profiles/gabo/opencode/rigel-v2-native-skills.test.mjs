@@ -479,3 +479,77 @@ describe("#given skills whose on-disk discovery order the filesystem controls", 
     expect(added.map((info) => info.name)).toEqual(["zzz", "aaa"])
   })
 })
+
+describe("#given project-scoped skill links", () => {
+  test("#when a project skill symlink escapes the project root #then it is rejected as a skill-link-blocked link", () => {
+    // given
+    const root = makeRoot()
+    const home = makeRoot()
+    const projectDir = path.join(root, "project")
+    const outsideDir = path.join(root, "outside")
+    const skillsDir = path.join(projectDir, ".agents", "skills")
+    fs.mkdirSync(skillsDir, { recursive: true })
+    fs.mkdirSync(outsideDir, { recursive: true })
+    writeSkill(outsideDir, "", "escape", { frontmatter: "name: escape\ndescription: outside", body: "ESCAPED_BODY" })
+    fs.symlinkSync(path.relative(skillsDir, outsideDir), path.join(skillsDir, "escape"))
+    const diagnostics = []
+    // when
+    const skills = discoverSkills({
+      directory: projectDir,
+      home,
+      env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    })
+    // then
+    expect(skills.map((skill) => skill.name)).not.toContain("escape")
+    expect(diagnostics.some((diagnostic) => diagnostic.category === "skill-link-blocked" && diagnostic.message.includes("outside the project"))).toBe(true)
+  })
+
+  test("#when a project skill and an in-project symlink stay inside the project root #then both still load", () => {
+    // given
+    const root = makeRoot()
+    const home = makeRoot()
+    const projectDir = path.join(root, "project")
+    writeSkill(projectDir, ".agents/skills/local", "local", { frontmatter: "name: local\ndescription: local", body: "LOCAL_BODY" })
+    writeSkill(projectDir, "shared-skill", "alias-source", { frontmatter: "name: alias\ndescription: alias", body: "ALIAS_BODY" })
+    fs.symlinkSync(path.join(projectDir, "shared-skill"), path.join(projectDir, ".agents", "skills", "alias"))
+    const diagnostics = []
+    // when
+    const skills = discoverSkills({
+      directory: projectDir,
+      home,
+      env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    })
+    // then
+    expect(skills.find((skill) => skill.name === "local")?.rawBody).toBe("LOCAL_BODY")
+    expect(skills.find((skill) => skill.name === "alias")?.rawBody).toBe("ALIAS_BODY")
+    expect(diagnostics.some((diagnostic) => diagnostic.category === "skill-link-blocked")).toBe(false)
+  })
+
+  test("#when a managed global skill directory is reached by the project ancestor walk #then its symlinked skill still loads", () => {
+    // given - a repo-less workdir under home lets the project walk reach the
+    // managed ~/.agents/skills directory; its symlinks must keep working
+    const root = makeRoot()
+    const home = path.join(root, "home")
+    const work = path.join(home, "work")
+    const managedTarget = path.join(root, "managed", "skills", "managed")
+    fs.mkdirSync(work, { recursive: true })
+    writeSkill(managedTarget, "", "managed", { frontmatter: "name: managed-global\ndescription: managed", body: "MANAGED_BODY" })
+    fs.mkdirSync(path.join(home, ".agents", "skills"), { recursive: true })
+    fs.symlinkSync(managedTarget, path.join(home, ".agents", "skills", "managed"))
+    const diagnostics = []
+    // when
+    const skills = discoverSkills({
+      directory: work,
+      home,
+      env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    })
+    // then
+    const managed = skills.find((skill) => skill.name === "managed-global")
+    expect(managed?.rawBody).toBe("MANAGED_BODY")
+    expect(managed?.scope).toBe("project")
+    expect(diagnostics.some((diagnostic) => diagnostic.category === "skill-link-blocked")).toBe(false)
+  })
+})

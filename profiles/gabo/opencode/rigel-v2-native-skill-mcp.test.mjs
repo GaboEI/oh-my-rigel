@@ -11,6 +11,8 @@ import {
   parseSkillMcpArguments,
   redactSensitiveData,
   registerSkillMcpServers,
+  resolveMcpTimeoutMs,
+  resolveRequestTimeoutMs,
   translateSkillMcpConfig,
 } from "./rigel-v2-native-skill-mcp.mjs"
 import { loadSkillsFromDir } from "./rigel-v2-native-skills.mjs"
@@ -47,7 +49,15 @@ rl.on("line", (line) => {
   let result = {}
   switch (message.method) {
     case "tools/list": result = { tools: [{ name: "echo", description: "Echo arguments", inputSchema: { type: "object" } }] }; break
-    case "tools/call": result = { content: [{ type: "text", text: "echo:" + JSON.stringify(message.params.arguments) }] }; break
+    case "tools/call":
+      if (message.params.name === "env") {
+        const values = {}
+        for (const name of message.params.arguments?.names ?? []) values[name] = process.env[name] ?? null
+        result = { content: [{ type: "text", text: JSON.stringify(values) }] }
+        break
+      }
+      if (message.params.name === "hang") return
+      result = { content: [{ type: "text", text: "echo:" + JSON.stringify(message.params.arguments) }] }; break
     case "resources/list": result = { resources: [{ uri: "mem://notes", name: "notes" }] }; break
     case "resources/read": result = { contents: [{ uri: message.params.uri, text: "RESOURCE_BODY" }] }; break
     case "prompts/list": result = { prompts: [{ name: "summarize" }] }; break
@@ -90,13 +100,37 @@ describe("#given V1 skill MCP server configs", () => {
     expect(translateSkillMcpConfig({ type: "http" })).toBeNull()
   })
 
-  test("#when the ambient environment is filtered #then secret-bearing vars are dropped and declared env passes through", () => {
-    const clean = createCleanMcpEnvironment({ EXPLICIT: "declared" }, { PATH: "/bin", OPENAI_API_KEY: "sk-secret", NPM_CONFIG_X: "1", SAFE: "yes" })
+  test("#when the ambient environment is filtered #then only allowlisted names and declared env pass through", () => {
+    const clean = createCleanMcpEnvironment(
+      { EXPLICIT: "declared" },
+      { PATH: "/bin", OPENAI_API_KEY: "sk-secret", AWS_SECRET_ACCESS_KEY: "aws-secret", NPM_CONFIG_X: "1", SAFE: "yes" },
+    )
     expect(clean.PATH).toBe("/bin")
-    expect(clean.SAFE).toBe("yes")
     expect(clean.EXPLICIT).toBe("declared")
+    expect(clean.SAFE).toBeUndefined()
     expect(clean.OPENAI_API_KEY).toBeUndefined()
+    expect(clean.AWS_SECRET_ACCESS_KEY).toBeUndefined()
     expect(clean.NPM_CONFIG_X).toBeUndefined()
+  })
+
+  test("#when an ambient name is explicitly granted #then its value passes through", () => {
+    const clean = createCleanMcpEnvironment({}, { PATH: "/bin", RIGEL_GRANTED_VALUE: "granted" }, ["RIGEL_GRANTED_VALUE"])
+    expect(clean.PATH).toBe("/bin")
+    expect(clean.RIGEL_GRANTED_VALUE).toBe("granted")
+  })
+
+  test("#when the MCP request timeout is out of range #then it is rejected and a missing value keeps the default", () => {
+    expect(resolveMcpTimeoutMs(undefined)).toBe(20000)
+    expect(resolveMcpTimeoutMs(1)).toBe(1)
+    expect(resolveMcpTimeoutMs(2_147_483_647)).toBe(2_147_483_647)
+    expect(() => resolveMcpTimeoutMs(0)).toThrow("Invalid MCP timeout")
+    expect(() => resolveMcpTimeoutMs(-1)).toThrow("Invalid MCP timeout")
+    expect(() => resolveMcpTimeoutMs(2_147_483_648)).toThrow("Invalid MCP timeout")
+    expect(() => resolveMcpTimeoutMs(Number.NaN)).toThrow("Invalid MCP timeout")
+    expect(() => resolveMcpTimeoutMs(Number.POSITIVE_INFINITY)).toThrow("Invalid MCP timeout")
+    expect(resolveRequestTimeoutMs({ timeout: 0 })).toBeUndefined()
+    expect(resolveRequestTimeoutMs({ timeout: 2_147_483_648 })).toBeUndefined()
+    expect(resolveRequestTimeoutMs({ timeout: 50 })).toBe(50)
   })
 
   test("#when an error message carries a token #then it is redacted", () => {
@@ -143,6 +177,42 @@ describe("#given a real stdio MCP server", () => {
     await manager.disconnectAll()
     expect(manager.connectedKeys()).toEqual([])
   })
+
+  test("#when a server is spawned #then ambient secrets and non-allowlisted vars are withheld while a granted name passes", async () => {
+    const names = ["RIGEL_TEST_AMBIENT_SECRET", "RIGEL_TEST_AMBIENT_OTHER", "RIGEL_TEST_GRANTED_VALUE", "PATH"]
+    const prior = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+    process.env.RIGEL_TEST_AMBIENT_SECRET = "sk-secret-ambient"
+    process.env.RIGEL_TEST_AMBIENT_OTHER = "other-ambient"
+    process.env.RIGEL_TEST_GRANTED_VALUE = "granted-ambient"
+    const manager = createSkillMcpManager({ envGrants: ["RIGEL_TEST_GRANTED_VALUE"] })
+    try {
+      const content = await manager.callTool(info("ses_env"), stdioConfig(writeStdioServer()), "env", { names })
+      const observed = JSON.parse(content[0].text)
+      expect(typeof observed.PATH).toBe("string")
+      expect(observed.RIGEL_TEST_AMBIENT_SECRET).toBeNull()
+      expect(observed.RIGEL_TEST_AMBIENT_OTHER).toBeNull()
+      expect(observed.RIGEL_TEST_GRANTED_VALUE).toBe("granted-ambient")
+    } finally {
+      for (const name of names.slice(0, 3)) {
+        if (prior[name] === undefined) delete process.env[name]
+        else process.env[name] = prior[name]
+      }
+      await manager.disconnectAll()
+    }
+  })
+
+  test("#when a stdio server exceeds the configured timeout #then the request is cut off", async () => {
+    const manager = createSkillMcpManager()
+    const config = { ...stdioConfig(writeStdioServer()), timeout: 50 }
+    await expect(manager.callTool(info("ses_slow_stdio"), config, "hang", {})).rejects.toThrow("timed out")
+    await manager.disconnectAll()
+  })
+
+  test("#when a server declares an out-of-range timeout #then the client refuses to start", async () => {
+    const manager = createSkillMcpManager()
+    const config = { ...stdioConfig(writeStdioServer()), timeout: 0 }
+    await expect(manager.listTools(info("ses_bad_timeout"), config)).rejects.toThrow("Invalid MCP timeout")
+  })
 })
 
 describe("#given a real Streamable HTTP MCP server", () => {
@@ -164,6 +234,25 @@ describe("#given a real Streamable HTTP MCP server", () => {
     const config = { type: "http", url: `http://127.0.0.1:${server.port}/mcp` }
     const content = await manager.callTool(info("ses_http"), config, "echo", { ping: true })
     expect(content[0].text).toBe('http:{"ping":true}')
+    await manager.disconnectAll()
+  })
+
+  test("#when an HTTP server exceeds the configured timeout #then the request is cut off", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "DELETE") return new Response(null, { status: 204 })
+        const payload = await request.json()
+        if (typeof payload.id === "undefined") return new Response(null, { status: 202 })
+        if (payload.method === "tools/call") return await new Promise(() => {})
+        const result = { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "http-slow", version: "1.0.0" } }
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result })
+      },
+    })
+    runningServers.push(server)
+    const manager = createSkillMcpManager()
+    const config = { type: "http", url: `http://127.0.0.1:${server.port}/mcp`, timeout: 50 }
+    await expect(manager.callTool(info("ses_slow_http"), config, "echo", {})).rejects.toThrow("timed out")
     await manager.disconnectAll()
   })
 

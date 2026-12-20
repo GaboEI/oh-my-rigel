@@ -309,11 +309,139 @@ function hasSkillRuntimeContractMismatch(body, contract) {
     || /\b(?:inline_spec|teamName)\b/.test(body)
 }
 
-function toSkillFromFile({ skillPath, resolvedPath, defaultName, scope, namePrefix = "", contract }) {
+export class SkillLinkBlockedError extends Error {
+  constructor(linkPath, target, projectRoot) {
+    const message = `Blocked skill link outside the project: ${linkPath} -> ${target}${projectRoot ? ` (project root: ${projectRoot})` : ""}. Add the target folder to your user skills settings to allow it.`
+    super(message)
+    this.name = "SkillLinkBlockedError"
+    this.path = linkPath
+    this.target = target
+    this.projectRoot = projectRoot
+    this.diagnostic = {
+      type: "warning",
+      category: "skill-link-blocked",
+      path: linkPath,
+      message,
+    }
+  }
+}
+
+function combineDiagnosticSinks(onDiagnostic, diagnostics) {
+  const callback = typeof onDiagnostic === "function" ? onDiagnostic : undefined
+  const collection = Array.isArray(diagnostics) ? diagnostics : undefined
+  if (!callback && !collection) return undefined
+  return (diagnostic) => {
+    if (callback) callback(diagnostic)
+    if (collection) collection.push(diagnostic)
+  }
+}
+
+function reportSkillError(error, skillPath, onDiagnostic) {
+  if (error instanceof SkillLinkBlockedError) {
+    if (typeof onDiagnostic === "function") onDiagnostic(error.diagnostic)
+    return
+  }
+  if (!(error instanceof Error)) throw error
+  if (typeof onDiagnostic !== "function") return
+  onDiagnostic({
+    type: "warning",
+    category: "skill-load-error",
+    path: skillPath,
+    message: `Failed to load skill ${skillPath}: ${error.message}`,
+  })
+}
+
+function pathIsInside(candidate, root) {
+  if (!root || typeof candidate !== "string" || typeof root !== "string") return false
+  const normalizedRoot = root.endsWith(path.sep) ? root.slice(0, -1) : root
+  if (candidate === normalizedRoot) return true
+  return candidate.startsWith(`${normalizedRoot}${path.sep}`)
+}
+
+function nativeRealpath(candidate) {
+  return fs.realpathSync.native ? fs.realpathSync.native(candidate) : fs.realpathSync(candidate)
+}
+
+function canonicalExistingPath(candidate) {
+  const resolved = path.resolve(candidate)
+  try { return nativeRealpath(resolved) } catch { return resolved }
+}
+
+// Mirrors `skillProjectRoot` in the upstream skill-provenance module: walk up
+// from a skill path until the project marker directory (`.agents`, `.claude`,
+// `.opencode`, ...) and return its parent.
+function skillProjectRootForPath(skillsDir) {
+  let current = path.resolve(skillsDir)
+  while (true) {
+    if ([".claude", ".agents", ".opencode", ".senpi", ".pi"].includes(path.basename(current))) {
+      return path.dirname(current)
+    }
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return gitRoot(skillsDir) ?? path.resolve(skillsDir)
+}
+
+// Project containment is opt-in for project-scoped discovery only. Managed
+// global directories (user skill dirs such as `~/.agents/skills`) may also be
+// reached by an ancestor walk when no git root stops it; those keep their
+// pre-existing unconfined behavior.
+function resolveSkillConfinement({ skillsDir, scope, projectRoot, confine, managed }) {
+  if (scope !== "project" && scope !== "opencode-project") return undefined
+  if (confine === false || managed === true) return undefined
+  const root = canonicalExistingPath(projectRoot ?? skillProjectRootForPath(skillsDir))
+  return { projectRoot: root }
+}
+
+function checkSkillPathContained(skillPath, confinement) {
+  const canonical = nativeRealpath(skillPath)
+  if (!pathIsInside(canonical, confinement.projectRoot)) {
+    throw new SkillLinkBlockedError(skillPath, canonical, confinement.projectRoot)
+  }
+  return canonical
+}
+
+// Upstream `checked-skill-read.ts`: pin the authorized in-project file without
+// following links before reading, so a concurrent swap back to an escaping
+// symlink is rejected even where O_NOFOLLOW is unavailable.
+function readSkillFileChecked(skillPath, confinement, canonicalSkillPath) {
+  const expected = fs.lstatSync(canonicalSkillPath)
+  if (!expected.isFile()) {
+    const code = expected.isDirectory() ? "EISDIR" : "EINVAL"
+    throw Object.assign(new Error(`${code}: expected a skill file, '${skillPath}'`), { code, path: skillPath })
+  }
+  let descriptor
+  try {
+    descriptor = fs.openSync(canonicalSkillPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    const opened = fs.fstatSync(descriptor)
+    if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino || fs.lstatSync(canonicalSkillPath).isSymbolicLink()) {
+      checkSkillPathContained(skillPath, confinement)
+      throw Object.assign(new Error(`ESTALE: skill file changed during read, '${skillPath}'`), { code: "ESTALE", path: skillPath })
+    }
+    return fs.readFileSync(descriptor, "utf8")
+  } catch (error) {
+    if (error instanceof SkillLinkBlockedError) throw error
+    try { checkSkillPathContained(skillPath, confinement) } catch (current) {
+      if (current instanceof SkillLinkBlockedError) throw current
+    }
+    throw error
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor)
+  }
+}
+
+function toSkillFromFile({ skillPath, resolvedPath, defaultName, scope, namePrefix = "", contract, confinement, onDiagnostic }) {
   let content
   try {
-    content = fs.readFileSync(skillPath, "utf8")
-  } catch {
+    if (confinement) {
+      const canonicalSkillPath = checkSkillPathContained(skillPath, confinement)
+      content = readSkillFileChecked(skillPath, confinement, canonicalSkillPath)
+    } else {
+      content = fs.readFileSync(skillPath, "utf8")
+    }
+  } catch (error) {
+    reportSkillError(error, skillPath, onDiagnostic)
     return null
   }
   const { data, body } = parseFrontmatter(content)
@@ -341,12 +469,26 @@ function toSkillFromFile({ skillPath, resolvedPath, defaultName, scope, namePref
   }
 }
 
-export function loadSkillsFromDir({ skillsDir, scope, namePrefix = "", depth = 0, maxDepth = 2, contract }) {
+export function loadSkillsFromDir({
+  skillsDir, scope, namePrefix = "", depth = 0, maxDepth = 2, contract,
+  projectRoot, confine, managed, onDiagnostic, diagnostics,
+}) {
+  const reportDiagnostic = combineDiagnosticSinks(onDiagnostic, diagnostics)
+  const confinement = resolveSkillConfinement({ skillsDir, scope, projectRoot, confine, managed })
+  if (confinement) {
+    try {
+      checkSkillPathContained(skillsDir, confinement)
+    } catch (error) {
+      reportSkillError(error, skillsDir, reportDiagnostic)
+      return []
+    }
+  }
   const skills = new Map()
   let entries
   try {
     entries = fs.readdirSync(skillsDir, { withFileTypes: true })
-  } catch {
+  } catch (error) {
+    reportSkillError(error, skillsDir, reportDiagnostic)
     return []
   }
   const add = (skill) => { if (skill && !skills.has(skill.name)) skills.set(skill.name, skill) }
@@ -355,19 +497,31 @@ export function loadSkillsFromDir({ skillsDir, scope, namePrefix = "", depth = 0
     const entryPath = path.join(skillsDir, entry.name)
     if (entry.isDirectory() || entry.isSymbolicLink()) {
       let resolvedPath = entryPath
-      try { resolvedPath = fs.realpathSync(entryPath) } catch { resolvedPath = entryPath }
+      if (confinement) {
+        try {
+          resolvedPath = checkSkillPathContained(entryPath, confinement)
+        } catch (error) {
+          reportSkillError(error, entryPath, reportDiagnostic)
+          continue
+        }
+      } else {
+        try { resolvedPath = fs.realpathSync(entryPath) } catch { resolvedPath = entryPath }
+      }
       const skillMd = path.join(resolvedPath, "SKILL.md")
-      if (isFile(skillMd)) { add(toSkillFromFile({ skillPath: skillMd, resolvedPath, defaultName: entry.name, scope, namePrefix, contract })); continue }
+      if (isFile(skillMd)) { add(toSkillFromFile({ skillPath: skillMd, resolvedPath, defaultName: entry.name, scope, namePrefix, contract, confinement, onDiagnostic: reportDiagnostic })); continue }
       const namedMd = path.join(resolvedPath, `${entry.name}.md`)
-      if (isFile(namedMd)) { add(toSkillFromFile({ skillPath: namedMd, resolvedPath, defaultName: entry.name, scope, namePrefix, contract })); continue }
+      if (isFile(namedMd)) { add(toSkillFromFile({ skillPath: namedMd, resolvedPath, defaultName: entry.name, scope, namePrefix, contract, confinement, onDiagnostic: reportDiagnostic })); continue }
       if (depth < maxDepth) {
         const nestedPrefix = namePrefix ? `${namePrefix}/${entry.name}` : entry.name
-        for (const nested of loadSkillsFromDir({ skillsDir: resolvedPath, scope, namePrefix: nestedPrefix, depth: depth + 1, maxDepth, contract })) add(nested)
+        for (const nested of loadSkillsFromDir({
+          skillsDir: resolvedPath, scope, namePrefix: nestedPrefix, depth: depth + 1, maxDepth, contract,
+          projectRoot: confinement?.projectRoot ?? projectRoot, confine, managed, onDiagnostic: reportDiagnostic,
+        })) add(nested)
       }
       continue
     }
     if (!/\.md$/i.test(entry.name)) continue
-    add(toSkillFromFile({ skillPath: entryPath, resolvedPath: skillsDir, defaultName: path.basename(entryPath, ".md"), scope, namePrefix, contract }))
+    add(toSkillFromFile({ skillPath: entryPath, resolvedPath: skillsDir, defaultName: path.basename(entryPath, ".md"), scope, namePrefix, contract, confinement, onDiagnostic: reportDiagnostic }))
   }
   return Array.from(skills.values())
 }
@@ -412,6 +566,35 @@ function findAncestorDirs(startDirectory, segmentPaths) {
   return found
 }
 
+// Same ancestor walk as `findAncestorDirs`, but keeps the project root
+// alongside each resolved directory so project-scoped skills can be confined
+// to the project that owns them.
+function findAncestorProjectDirs(startDirectory, segmentPaths) {
+  const found = []
+  const seen = new Set()
+  const stop = gitRoot(startDirectory)
+  const stopRoot = stop ? safeRealpath(stop) : undefined
+  let current = path.resolve(startDirectory)
+  while (true) {
+    for (const segments of segmentPaths) {
+      const candidate = path.join(current, ...segments)
+      if (!directoryExists(candidate)) continue
+      const resolved = safeRealpath(candidate)
+      if (seen.has(resolved)) continue
+      seen.add(resolved)
+      found.push({
+        dir: resolved,
+        projectRoot: stopRoot ?? safeRealpath(path.dirname(path.dirname(candidate))),
+      })
+    }
+    if (stop && path.resolve(current) === path.resolve(stop)) break
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return found
+}
+
 function safeRealpath(candidate) {
   try { return fs.realpathSync(candidate) } catch { return candidate }
 }
@@ -425,10 +608,26 @@ function opencodeConfigDirs(env) {
   return Array.from(dirs)
 }
 
-function discoverScope(dirs, scope, contract) {
+function discoverScope(dirs, scope, contract, onDiagnostic) {
   const out = []
   for (const dir of dirs) {
-    out.push(...loadSkillsFromDir({ skillsDir: dir, scope, contract }))
+    out.push(...loadSkillsFromDir({ skillsDir: dir, scope, contract, onDiagnostic }))
+  }
+  return out
+}
+
+function discoverProjectScope(entries, scope, contract, managedRoots, onDiagnostic) {
+  const out = []
+  for (const entry of entries) {
+    const managed = managedRoots.has(safeRealpath(entry.dir))
+    out.push(...loadSkillsFromDir({
+      skillsDir: entry.dir,
+      scope,
+      contract,
+      projectRoot: entry.projectRoot,
+      managed,
+      onDiagnostic,
+    }))
   }
   return out
 }
@@ -483,24 +682,26 @@ function configuredSkillDirs(config, directory) {
   return dirs
 }
 
-export function discoverSkills({ directory, home = os.homedir(), env = process.env, runtimeEnv, config, userCategories } = {}) {
+export function discoverSkills({ directory, home = os.homedir(), env = process.env, runtimeEnv, config, userCategories, onDiagnostic, diagnostics } = {}) {
   const start = directory || process.cwd()
   const homeDir = home || os.homedir()
-  const opencodeProjectDirs = findAncestorDirs(start, [[".opencode", "skills"], [".opencode", "skill"]])
-  const claudeProjectDirs = findAncestorDirs(start, [[".claude", "skills"]])
-  const agentsProjectDirs = findAncestorDirs(start, [[".agents", "skills"]])
+  const reportDiagnostic = combineDiagnosticSinks(onDiagnostic, diagnostics)
+  const opencodeProjectDirs = findAncestorProjectDirs(start, [[".opencode", "skills"], [".opencode", "skill"]])
+  const claudeProjectDirs = findAncestorProjectDirs(start, [[".claude", "skills"]])
+  const agentsProjectDirs = findAncestorProjectDirs(start, [[".agents", "skills"]])
   const opencodeGlobals = opencodeConfigDirs({ ...env, HOME: homeDir }).flatMap((dir) => [path.join(dir, "skills"), path.join(dir, "skill")])
   const claudeConfigDir = (env.CLAUDE_CONFIG_DIR && String(env.CLAUDE_CONFIG_DIR).trim()) || path.join(homeDir, ".claude")
   const userDirs = [path.join(claudeConfigDir, "skills"), path.join(homeDir, ".agents", "skills")]
+  const managedRoots = new Set([...opencodeGlobals, ...userDirs].map(safeRealpath))
   const contract = { env: runtimeEnv ?? env, userCategories }
 
   return dedupeSkills([
-    ...discoverScope(opencodeProjectDirs, "opencode-project", contract),
-    ...discoverScope(opencodeGlobals, "opencode", contract),
-    ...discoverScope(claudeProjectDirs, "project", contract),
-    ...discoverScope(agentsProjectDirs, "project", contract),
-    ...discoverScope(configuredSkillDirs(config, start), "config", contract),
-    ...discoverScope(userDirs, "user", contract),
+    ...discoverProjectScope(opencodeProjectDirs, "opencode-project", contract, managedRoots, reportDiagnostic),
+    ...discoverScope(opencodeGlobals, "opencode", contract, reportDiagnostic),
+    ...discoverProjectScope(claudeProjectDirs, "project", contract, managedRoots, reportDiagnostic),
+    ...discoverProjectScope(agentsProjectDirs, "project", contract, managedRoots, reportDiagnostic),
+    ...discoverScope(configuredSkillDirs(config, start), "config", contract, reportDiagnostic),
+    ...discoverScope(userDirs, "user", contract, reportDiagnostic),
   ])
 }
 
@@ -637,9 +838,9 @@ function addNativeSkill(collection, skill) {
 // Host-registered names win over ours, matching OmO's "existing entry wins"
 // precedence. Returns the discovered list so delegation can inject real bodies
 // without re-reading the disk.
-export async function registerNativeSkills(context, { directory, home, env, runtimeEnv, disabledSkills, config, userCategories } = {}) {
+export async function registerNativeSkills(context, { directory, home, env, runtimeEnv, disabledSkills, config, userCategories, onDiagnostic, diagnostics } = {}) {
   const target = directory ?? context?.location?.directory ?? process.cwd()
-  const discovered = discoverSkills({ directory: target, home, env, runtimeEnv, config: config ?? context?.config, userCategories })
+  const discovered = discoverSkills({ directory: target, home, env, runtimeEnv, config: config ?? context?.config, userCategories, onDiagnostic, diagnostics })
   const disabled = toDisabledSkillSet(disabledSkills)
   const enabled = disabled.size > 0
     ? discovered.filter((skill) => !isDisabledSkillAlias(skill, disabled))

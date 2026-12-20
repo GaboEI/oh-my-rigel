@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**Project-scoped skills can no longer read outside their project, and skill MCP servers no longer inherit ambient secrets.** A symlinked skill whose target resolves outside the project root is rejected with a `skill-link-blocked` diagnostic and a pinned read protects against symlink swaps. MCP processes now receive an allowlist of environment variable names instead of the full ambient environment, and MCP requests honour a validated per-request timeout on both stdio and HTTP transports.
+
 **The full profile suite can be run without host-environment contamination.** `npm run test:full-isolated` builds a disposable HOME/XDG environment before running `profiles/gabo`, so installer tests no longer read the real machine's mise configuration and fail for unrelated reasons. The default timeout was raised to 20 s for the slow goal-vendor materialization tests.
 
 **Interrupting `rigel_task` now aborts the delegated child instead of leaving it running as an orphan.** The tool's abort signal reaches foreground delegation and the background readiness window; the child session is interrupted once and no fallback client starts a second child.
