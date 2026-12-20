@@ -4,7 +4,7 @@
 // so this command resolves the catalog from the running V2 host and writes a
 // capabilities snapshot into the Rigel state dir. It never launches OpenCode and
 // never reads the V1 cache.
-import { mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 import { fail, parseArgs, writeJson } from "../rigel-v2-cli-io.mjs"
@@ -12,6 +12,21 @@ import { fail, parseArgs, writeJson } from "../rigel-v2-cli-io.mjs"
 function defaultOut(io) {
   const labRoot = io.env.RIGEL_V2_LAB_ROOT ?? path.join(io.home, ".local", "share", "opencode-v2-lab")
   return path.join(labRoot, "rigel", "model-capabilities.json")
+}
+
+function comparableSnapshot({ generatedAt: _generatedAt, ...catalog }) {
+  return catalog
+}
+
+function snapshotUnchanged(out, snapshot) {
+  if (!existsSync(out)) return false
+  try {
+    const existing = JSON.parse(readFileSync(out, "utf8"))
+    if (existing === null || typeof existing !== "object" || Array.isArray(existing)) return false
+    return JSON.stringify(comparableSnapshot(existing)) === JSON.stringify(comparableSnapshot(snapshot))
+  } catch {
+    return false
+  }
 }
 
 export const refreshModelCapabilitiesCommand = {
@@ -55,8 +70,10 @@ export const refreshModelCapabilitiesCommand = {
       models,
     }
     const out = options.out !== undefined ? String(options.out) : defaultOut(io)
-    mkdirSync(path.dirname(out), { recursive: true })
-    writeFileSync(out, `${JSON.stringify(snapshot, null, 2)}\n`)
+    if (!snapshotUnchanged(out, snapshot)) {
+      mkdirSync(path.dirname(out), { recursive: true })
+      writeFileSync(out, `${JSON.stringify(snapshot, null, 2)}\n`)
+    }
 
     if (options.json === true) {
       writeJson(io, { sourceUrl: snapshot.sourceUrl, generatedAt: snapshot.generatedAt, modelCount: snapshot.modelCount, out })

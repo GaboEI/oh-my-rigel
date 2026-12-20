@@ -273,6 +273,64 @@ describe("#given the refresh-model-capabilities command", () => {
     expect(await refreshModelCapabilitiesCommand.run(["--out", out], io)).toBe(1)
     expect(existsSync(out)).toBe(false)
   })
+
+  const catalogA = () => ({ data: [{ id: "m1" }, { id: "m2" }] })
+  const catalogB = () => ({ data: [{ id: "m1" }, { id: "m2" }, { id: "m3" }] })
+  const ioFor = (catalog) => captureIo({ fetch: async () => ({ ok: true, status: 200, json: async () => catalog }) })
+  const stampSentinel = (out) => {
+    const snapshot = JSON.parse(readFileSync(out, "utf8"))
+    snapshot.generatedAt = "2000-01-01T00:00:00.000Z"
+    writeFileSync(out, `${JSON.stringify(snapshot, null, 2)}\n`)
+  }
+
+  test("#when the catalog is identical #then the snapshot is not rewritten", async () => {
+    const out = join(tempDir("rigel-cap-"), "cap.json")
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    stampSentinel(out)
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    expect(JSON.parse(readFileSync(out, "utf8")).generatedAt).toBe("2000-01-01T00:00:00.000Z")
+  })
+
+  test("#when the catalog changes #then the snapshot is rewritten", async () => {
+    const out = join(tempDir("rigel-cap-"), "cap.json")
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    stampSentinel(out)
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    expect(JSON.parse(readFileSync(out, "utf8")).generatedAt).toBe("2000-01-01T00:00:00.000Z")
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogB()))).toBe(0)
+    const written = JSON.parse(readFileSync(out, "utf8"))
+    expect(written.modelCount).toBe(3)
+    expect(written.generatedAt).not.toBe("2000-01-01T00:00:00.000Z")
+  })
+
+  test("#when the snapshot file is invalid JSON #then it is repaired", async () => {
+    const out = join(tempDir("rigel-cap-"), "cap.json")
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    stampSentinel(out)
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    expect(JSON.parse(readFileSync(out, "utf8")).generatedAt).toBe("2000-01-01T00:00:00.000Z")
+    writeFileSync(out, "not json")
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], ioFor(catalogA()))).toBe(0)
+    expect(JSON.parse(readFileSync(out, "utf8")).modelCount).toBe(2)
+  })
+
+  test("#when a write is skipped #then the CLI output contract is unchanged", async () => {
+    const out = join(tempDir("rigel-cap-"), "cap.json")
+    const firstIo = ioFor(catalogA())
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out, "--json"], firstIo)).toBe(0)
+    const firstText = readFileSync(out, "utf8")
+    expect(firstText).toBe(`${JSON.stringify(JSON.parse(firstText), null, 2)}\n`)
+    stampSentinel(out)
+    const skippedIo = ioFor(catalogA())
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out, "--json"], skippedIo)).toBe(0)
+    const json = JSON.parse(skippedIo.text())
+    expect(Object.keys(json).sort()).toEqual(["generatedAt", "modelCount", "out", "sourceUrl"])
+    expect(json.generatedAt).not.toBe("2000-01-01T00:00:00.000Z")
+    expect(new Date(json.generatedAt).toString()).not.toBe("Invalid Date")
+    const textIo = ioFor(catalogA())
+    expect(await refreshModelCapabilitiesCommand.run(["--out", out], textIo)).toBe(0)
+    expect(textIo.text()).toBe(`Model capabilities refreshed: 2 models -> ${out}\n`)
+  })
 })
 
 describe("#given the ast-grep command", () => {
