@@ -17,6 +17,11 @@ function eventMessage(event) {
  * headless V2 server does not emit `session.idle` for an ordinary completed
  * turn (only `session.execution.succeeded`), so omitting the latter left the
  * todo-continuation gate permanently unarmed in the lab.
+ *
+ * This 500 ms dedupe is only a secondary guard. Primary idempotency belongs to
+ * the todo-continuation enforcer's per-session `idleEdgeConsumed` latch, which
+ * is set when an idle edge dispatches and released only by assistant output or
+ * genuine user activity (or session clear/dispose).
  */
 export function createNativeIdleGate({ now = () => Date.now(), windowMs = 500 } = {}) {
   const recent = new Map()

@@ -20,7 +20,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, jest, test } from "bun:test"
 import plugin from "./rigel-v2-native.mjs"
 import { CONTINUATION_PROMPT_MARKER } from "./rigel-v2-todo-continuation-prompt.mjs"
 
@@ -150,7 +150,19 @@ function createRuntimeHarness({ todos, agent, messages } = {}) {
   const storage = memoryStorage(todos ? { [TODO_KEY]: todoEnvelope(todos) } : {})
   const events = createEventStream()
   const directory = mkdtempSync(join(tmpdir(), "rigel-v2-todo-cont-"))
-  const defaultMessages = [{ id: "m1", role: "user", time: { created: 1 }, parts: [{ type: "text", text: "hello" }] }]
+  const defaultMessages = [
+    { id: "m1", role: "user", time: { created: 1 }, parts: [{ type: "text", text: "hello" }] },
+    {
+      id: "m2",
+      role: "assistant",
+      time: { created: 2 },
+      info: { role: "assistant", finish: "tool-calls" },
+      content: [{ type: "tool", tool: "bash", state: { status: "completed", input: { command: "ls" } } }],
+    },
+  ]
+  const transcript = messages ?? defaultMessages
+  const promptWaiters = []
+  let contextGate
   const context = {
     location: { directory },
     storage,
@@ -161,12 +173,19 @@ function createRuntimeHarness({ todos, agent, messages } = {}) {
         return { dispose() {} }
       },
       get: async ({ sessionID }) => ({ data: sessionID === SESSION_ID ? { id: sessionID, ...(agent ? { agent } : {}) } : undefined }),
-      context: async ({ sessionID }) => ({
-        data: sessionID === SESSION_ID ? (messages ?? defaultMessages) : [],
-      }),
+      context: async ({ sessionID }) => {
+        if (contextGate) {
+          const gate = contextGate
+          contextGate = undefined
+          gate.entered()
+          await gate.released
+        }
+        return { data: sessionID === SESSION_ID ? transcript : [] }
+      },
       create: async () => ({ data: { id: "ses_child" } }),
       prompt: async (input) => {
         promptCalls.push(input)
+        for (const resolve of promptWaiters.splice(0)) resolve(input)
         return { data: {} }
       },
     },
@@ -197,7 +216,29 @@ function createRuntimeHarness({ todos, agent, messages } = {}) {
       },
     },
   }
-  return { context, added, sessionHooks, storage, events, promptCalls, directory }
+  function holdNextContextRead() {
+    let enteredResolve
+    let releaseResolve
+    const entered = new Promise((resolve) => { enteredResolve = resolve })
+    const released = new Promise((resolve) => { releaseResolve = resolve })
+    contextGate = { entered: enteredResolve, released }
+    return { entered, release: releaseResolve }
+  }
+  function waitForNextPrompt() {
+    return new Promise((resolve) => { promptWaiters.push(resolve) })
+  }
+  return {
+    context,
+    added,
+    sessionHooks,
+    storage,
+    events,
+    promptCalls,
+    directory,
+    messages: transcript,
+    holdNextContextRead,
+    waitForNextPrompt,
+  }
 }
 
 /** Push one idle event and wait until the runtime's loop has processed it. */
@@ -215,15 +256,26 @@ async function pushEvent(events, event) {
 }
 
 async function withHarness(options, run) {
-  const harness = createRuntimeHarness(options)
-  const dispose = await plugin.setup(harness.context)
+  const settings = options ?? {}
+  const harness = createRuntimeHarness(settings)
+  const previousCountdown = process.env.RIGEL_TODO_CONTINUATION_COUNTDOWN_MS
+  if (settings.countdownMs === null) delete process.env.RIGEL_TODO_CONTINUATION_COUNTDOWN_MS
+  else process.env.RIGEL_TODO_CONTINUATION_COUNTDOWN_MS = String(settings.countdownMs ?? 0)
+  let dispose
   try {
+    dispose = await plugin.setup(harness.context)
     await run(harness)
   } finally {
-    await dispose()
+    if (dispose) await dispose()
     harness.events.close()
     rmSync(harness.directory, { recursive: true, force: true })
+    if (previousCountdown === undefined) delete process.env.RIGEL_TODO_CONTINUATION_COUNTDOWN_MS
+    else process.env.RIGEL_TODO_CONTINUATION_COUNTDOWN_MS = previousCountdown
   }
+}
+
+async function flushMicrotasks(times = 100) {
+  for (let index = 0; index < times; index += 1) await Promise.resolve()
 }
 
 describe("#given the native V2 runtime with the todo-continuation enforcer wired", () => {
@@ -284,7 +336,7 @@ describe("#given the native V2 runtime with the todo-continuation enforcer wired
   })
 
   test("#when the transcript question is answered #then it injects", async () => {
-    const messages = [{ type: "assistant", content: [{ type: "tool", name: "question", state: { status: "completed" } }] }]
+    const messages = [{ type: "assistant", info: { role: "assistant", finish: "tool-calls" }, content: [{ type: "tool", name: "question", state: { status: "completed" } }] }]
     await withHarness({ todos: [trackedTodo("a", "pending")], messages }, async ({ events, promptCalls }) => {
       // when
       await pushIdle(events)
@@ -321,6 +373,152 @@ describe("#given the native V2 runtime with the todo-continuation enforcer wired
       await pushIdle(events)
       // then
       expect(promptCalls).toHaveLength(0)
+    })
+  })
+
+  test("#when no countdown override is set #then the default two-second countdown delays injection", async () => {
+    jest.useFakeTimers()
+    try {
+      await withHarness({ todos: [trackedTodo("a", "pending")], countdownMs: null }, async ({ events, promptCalls }) => {
+        await pushIdle(events)
+        expect(promptCalls).toHaveLength(0)
+        jest.advanceTimersByTime(1999)
+        await flushMicrotasks()
+        expect(promptCalls).toHaveLength(0)
+        jest.advanceTimersByTime(1)
+        await flushMicrotasks()
+        expect(promptCalls).toHaveLength(1)
+      })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("#when activity arrives between the idle decision and dispatch #then the countdown dispatch is cancelled", async () => {
+    jest.useFakeTimers()
+    try {
+      await withHarness({ todos: [trackedTodo("a", "pending")], countdownMs: null }, async ({ events, promptCalls }) => {
+        await pushIdle(events)
+        expect(promptCalls).toHaveLength(0)
+        jest.advanceTimersByTime(1000)
+        await pushEvent(events, { type: "session.text.delta", data: {} })
+        jest.advanceTimersByTime(3000)
+        await flushMicrotasks()
+        expect(promptCalls).toHaveLength(0)
+      })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("#when three staggered idle events arrive without activity #then exactly one dispatch happens", async () => {
+    jest.useFakeTimers()
+    try {
+      await withHarness({ todos: [trackedTodo("a", "pending")] }, async ({ events, promptCalls }) => {
+        await pushIdle(events)
+        expect(promptCalls).toHaveLength(1)
+        jest.advanceTimersByTime(6000)
+        await pushIdle(events)
+        jest.advanceTimersByTime(6000)
+        await pushIdle(events)
+        expect(promptCalls).toHaveLength(1)
+      })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("#when session.execution.interrupted arrives #then it resets continuation bookkeeping after activity", async () => {
+    jest.useFakeTimers()
+    try {
+      await withHarness(
+        { todos: [trackedTodo("a", "pending"), trackedTodo("b", "pending")] },
+        async ({ events, promptCalls, storage }) => {
+          await pushIdle(events)
+          expect(promptCalls).toHaveLength(1)
+          await pushEvent(events, { type: "session.execution.interrupted", data: {} })
+          await storage.set(TODO_KEY, todoEnvelope([trackedTodo("a", "completed"), trackedTodo("b", "pending")]))
+          await pushEvent(events, { type: "session.text.delta", data: {} })
+          jest.advanceTimersByTime(600)
+          await pushIdle(events)
+          expect(promptCalls).toHaveLength(2)
+        },
+      )
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("#when inbox enqueued defers classification #then pending blocks idle and delivered exact echo clears it", async () => {
+    jest.useFakeTimers()
+    try {
+      await withHarness(
+        {
+          todos: [trackedTodo("a", "pending"), trackedTodo("b", "pending")],
+          messages: [
+            {
+              id: "m2",
+              role: "assistant",
+              time: { created: 2 },
+              info: { role: "assistant", finish: "tool-calls" },
+              content: [{ type: "tool", tool: "bash", state: { status: "completed", input: { command: "ls" } } }],
+            },
+          ],
+        },
+        async ({ events, promptCalls, messages }) => {
+          await pushIdle(events)
+          expect(promptCalls).toHaveLength(1)
+
+          // Consume the post-injection observation window without progress so
+          // the latch and awaiting flag are already settled before the inbox race.
+          jest.advanceTimersByTime(6000)
+          await pushIdle(events)
+          expect(promptCalls).toHaveLength(1)
+
+          await pushEvent(events, { type: "session.inbox.enqueued", data: {} })
+          await pushEvent(events, { type: "session.text.delta", data: {} })
+          jest.advanceTimersByTime(600)
+          await pushIdle(events)
+          expect(promptCalls).toHaveLength(1)
+
+          const injectedText = promptCalls[0].text
+          messages.push({
+            id: "m3",
+            role: "user",
+            time: { created: 3 },
+            content: [{ type: "text", text: injectedText }],
+          })
+          messages.push({
+            id: "m4",
+            role: "assistant",
+            time: { created: 4 },
+            info: { role: "assistant", finish: "tool-calls" },
+            content: [{ type: "tool", tool: "bash", state: { status: "completed", input: { command: "ls" } } }],
+          })
+          await pushEvent(events, { type: "session.inbox.delivered", data: {} })
+          jest.advanceTimersByTime(600)
+          await pushIdle(events)
+          expect(promptCalls).toHaveLength(2)
+        },
+      )
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("#when inbox.delivered is processed #then the event loop awaits onEvent before requesting the next event", async () => {
+    await withHarness({ todos: [trackedTodo("a", "pending")] }, async ({ events, holdNextContextRead }) => {
+      await pushIdle(events)
+      const gate = holdNextContextRead()
+      const advanced = events.whenNextRequested()
+      events.push({ type: "session.inbox.delivered", data: { sessionID: SESSION_ID } })
+      await gate.entered
+      let loopAdvanced = false
+      advanced.then(() => { loopAdvanced = true })
+      await flushMicrotasks(20)
+      expect(loopAdvanced).toBe(false)
+      gate.release()
+      await advanced
     })
   })
 })

@@ -1798,9 +1798,9 @@ export default {
       sessionState.registerStore({ clear: (sessionID) => preemptiveCompaction.clear(sessionID) })
     }
     // V1's countdown existed to render a TUI toast; the headless V2 runtime has
-    // no such surface, so it injects immediately by default. The countdown and
-    // inFlight machinery stays owned and cancellable by the enforcer, and
-    // RIGEL_TODO_CONTINUATION_COUNTDOWN_MS arms a delayed injection window.
+    // no such surface, so the default is the V1 two-second countdown
+    // (`COUNTDOWN_SECONDS = 2`), still owned and cancellable by the enforcer.
+    // `RIGEL_TODO_CONTINUATION_COUNTDOWN_MS` overrides the delay.
     const configuredCountdownMs = Number(process.env.RIGEL_TODO_CONTINUATION_COUNTDOWN_MS)
     // Default-off QA seam: inert unless a control file exists under the
     // runtime's own state root. It is the only way to drive the failure/cooldown
@@ -1813,9 +1813,13 @@ export default {
       getMessages: getSessionMessages,
       resolveAgent: sessionAgentResolver,
       backgroundManager,
+      hasBackgroundWork: (sessionID) =>
+        (backgroundManager?.activeCount?.(sessionID) ?? 0) + (backgroundManager?.pendingWakeCount?.(sessionID) ?? 0) > 0,
+      isDelegatedChild: (sessionID) => childSessionIDs.has(sessionID),
+      isRecovering: (sessionID) => compactionIncident.has(sessionID),
       isContinuationStopped: (sessionID) => stopContinuationState.isStopped?.(sessionID) ?? false,
       dispatch: todoContinuationQa.wrapDispatch(({ sessionID, text }) => context.session.prompt({ sessionID, text, resume: true })),
-      countdownMs: Number.isFinite(configuredCountdownMs) && configuredCountdownMs >= 0 ? configuredCountdownMs : 0,
+      countdownMs: Number.isFinite(configuredCountdownMs) && configuredCountdownMs >= 0 ? configuredCountdownMs : 2000,
       onError: (message) => console.error(message),
     })
     // Task 15: the monitor registry is created inside `tool.transform` (it needs
@@ -1859,7 +1863,7 @@ export default {
             // Observe abort / token-limit / unrecoverable errors, compaction
             // epochs and message activity so the continuation skip gates reflect
             // real session state instead of constants.
-            todoContinuation.onEvent(event)
+            await todoContinuation.onEvent(event)
             // Event-driven wake retry. A parent-prompt failure leaves the wake
             // pending; the next event re-queues it, so no timer or poller is
             // needed. A no-op when nothing is pending.

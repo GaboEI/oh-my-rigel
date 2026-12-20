@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+**Todo continuation no longer re-injects while the session is waiting on a shell, subagent, wake, unresolved tool or the maintainer.** The V2 gate now requires a verified involuntary stop signal, reads the turn-boundary blocker, recognizes its own directive by exact text, and emits one injection per logical turn instead of three.
+
 **`exclude_models` now keeps a model out of every native V2 resolution chain, including an explicit `omo.jsonc` pin.** The layer-unioned wildcard, case-insensitive list is honored by category, agent, fallback, explicit-pin and background respawn selection so an excluded model is skipped and the next available rung wins, and `rigel-v2 doctor --models` (also with `--json`) prints each category and agent chain with every discarded rung and the `exclude_models` reason.
 
 **Skill path expectations are canonical on Windows and the staged senpi bundles match the pinned CI toolchain.** Skill registration now reports the realpath-resolved SKILL.md path on every platform, and the generated bundles were rebuilt with node 24 and bun 1.4.2 so the CI freshness checks pass again.

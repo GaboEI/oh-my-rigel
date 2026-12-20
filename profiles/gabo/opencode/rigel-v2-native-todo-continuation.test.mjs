@@ -16,8 +16,20 @@ function assistantTool(name, status = "pending", extra = {}) {
   return { type: "assistant", content: [{ type: "tool", tool: name, state: { status }, ...extra }] }
 }
 
+function assistantToolTurn(name = "read", status = "completed", extra = {}) {
+  return {
+    type: "assistant",
+    finish: "stop",
+    content: [{ type: "tool", tool: name, state: { status }, ...extra }],
+  }
+}
+
 function assistantText(text = "working") {
   return { type: "assistant", content: [{ type: "text", text }] }
+}
+
+function userText(text) {
+  return { type: "user", content: [{ type: "text", text }] }
 }
 
 function harness(overrides = {}) {
@@ -25,13 +37,14 @@ function harness(overrides = {}) {
   let clock = 1_000_000
   const options = {
     readTodos: async () => [todo()],
-    getMessages: async () => ({ data: [assistantText()] }),
+    getMessages: async () => ({ data: [assistantToolTurn()] }),
     resolveAgent: async () => "sisyphus",
     backgroundManager: { activeCount: () => 0 },
     isContinuationStopped: () => false,
     dispatch: async (input) => { dispatches.push(input) },
     now: () => clock,
     countdownMs: 0,
+    onError: () => {},
     ...overrides,
   }
   const enforcer = createNativeTodoContinuationEnforcer(options)
@@ -175,6 +188,7 @@ describe("#given the todo-continuation enforcer", () => {
       const { enforcer, advance } = harness({ dispatch: async () => { throw new Error("boom") } })
       for (let index = 0; index < 6; index += 1) {
         advance(200_000)
+        await enforcer.onEvent({ type: "session.text.delta", data: { sessionID: SESSION } })
         await enforcer.handleIdle(SESSION)
       }
       expect(enforcer.getState(SESSION).consecutiveFailures).toBe(5)
@@ -190,7 +204,7 @@ describe("#given the todo-continuation enforcer", () => {
   describe("#when an abort error arrives", () => {
     test("#then the gate skips on the cancellation it records", async () => {
       const { enforcer } = harness()
-      enforcer.onEvent({ type: "session.error", sessionID: SESSION, error: { name: "MessageAbortedError" } })
+      await enforcer.onEvent({ type: "session.error", sessionID: SESSION, error: { name: "MessageAbortedError" } })
 
       expect(await enforcer.handleIdle(SESSION)).toEqual({ action: "skip", reason: "session was cancelled" })
       expect(enforcer.getState(SESSION).abortDetectedAt).toBe(1_000_000)
@@ -200,7 +214,7 @@ describe("#given the todo-continuation enforcer", () => {
   describe("#when a token-limit error arrives", () => {
     test("#then the gate skips on the token-limit flag", async () => {
       const { enforcer } = harness()
-      enforcer.onEvent({ type: "session.error", sessionID: SESSION, error: { message: "prompt is too long" } })
+      await enforcer.onEvent({ type: "session.error", sessionID: SESSION, error: { message: "prompt is too long" } })
 
       expect(await enforcer.handleIdle(SESSION)).toEqual({ action: "skip", reason: "token limit detected" })
     })
@@ -209,7 +223,7 @@ describe("#given the todo-continuation enforcer", () => {
   describe("#when a compaction event arms the guard", () => {
     test("#then the gate skips until the guard is acknowledged", async () => {
       const { enforcer } = harness()
-      enforcer.onEvent({ type: "session.compacted", sessionID: SESSION })
+      await enforcer.onEvent({ type: "session.compacted", sessionID: SESSION })
 
       expect(enforcer.isCompactionGuardActive(SESSION)).toBe(true)
       expect(await enforcer.handleIdle(SESSION)).toEqual({ action: "skip", reason: "compaction guard active" })
@@ -221,7 +235,7 @@ describe("#given the todo-continuation enforcer", () => {
       const { enforcer } = harness()
       await enforcer.handleIdle(SESSION)
 
-      enforcer.onEvent({ type: "session.text.delta", data: { sessionID: SESSION } })
+      await enforcer.onEvent({ type: "session.text.delta", data: { sessionID: SESSION } })
 
       expect(enforcer.getState(SESSION).continuationResponseObserved).toBe(true)
     })
@@ -230,7 +244,7 @@ describe("#given the todo-continuation enforcer", () => {
       const { enforcer } = harness()
       await enforcer.handleIdle(SESSION)
 
-      enforcer.onEvent({ type: "session.tool.progress", data: { sessionID: SESSION } })
+      await enforcer.onEvent({ type: "session.tool.progress", data: { sessionID: SESSION } })
 
       expect(enforcer.getState(SESSION).continuationResponseObserved).toBe(true)
     })
@@ -239,7 +253,7 @@ describe("#given the todo-continuation enforcer", () => {
       const { enforcer } = harness()
       await enforcer.handleIdle(SESSION)
 
-      enforcer.onEvent({ type: "session.tool.failed", data: { sessionID: SESSION } })
+      await enforcer.onEvent({ type: "session.tool.failed", data: { sessionID: SESSION } })
 
       expect(enforcer.getState(SESSION).continuationResponseObserved).toBe(true)
     })
@@ -248,23 +262,357 @@ describe("#given the todo-continuation enforcer", () => {
       const { enforcer } = harness()
       await enforcer.handleIdle(SESSION)
 
-      enforcer.onEvent({ type: "session.revert.staged", data: { sessionID: SESSION } })
-      enforcer.onEvent({ type: "session.revert.cleared", data: { sessionID: SESSION } })
+      await enforcer.onEvent({ type: "session.revert.staged", data: { sessionID: SESSION } })
+      await enforcer.onEvent({ type: "session.revert.cleared", data: { sessionID: SESSION } })
 
       const state = enforcer.getState(SESSION)
       expect(state.continuationResponseObserved).toBe(false)
       expect(state.continuationBlockReason).not.toBe("directive-response")
     })
 
-    test("#then a new inbound user message records a user interruption", async () => {
-      const { enforcer } = harness()
+    test("#then an enqueued message without transcript text arms classification and skips", async () => {
+      const { enforcer, dispatches } = harness()
+      await enforcer.onEvent({ type: "session.inbox.enqueued", data: { sessionID: SESSION } })
+
+      const state = enforcer.getState(SESSION)
+      expect(state.pendingInboxClassification).toBe(true)
+      expect(state.continuationBlockReason).toBeUndefined()
+
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "pending inbox classification",
+      })
+      expect(dispatches).toHaveLength(0)
+    })
+
+    test("#then enqueued defers even when the transcript already carries the prior directive", async () => {
+      let messages = [assistantToolTurn()]
+      const { enforcer, dispatches } = harness({
+        getMessages: async () => ({ data: messages }),
+      })
+      await enforcer.handleIdle(SESSION)
+      expect(dispatches).toHaveLength(1)
+
+      messages = [userText(dispatches[0].text)]
+      await enforcer.onEvent({ type: "session.inbox.enqueued", data: { sessionID: SESSION } })
+      const state = enforcer.getState(SESSION)
+      expect(state.pendingInboxClassification).toBe(true)
+      expect(state.continuationBlockReason).toBeUndefined()
+
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "pending inbox classification",
+      })
+      expect(dispatches).toHaveLength(1)
+
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).pendingInboxClassification).toBe(false)
+      expect(enforcer.getState(SESSION).continuationBlockReason).toBeUndefined()
+    })
+
+    test("#then enqueued then idle then delivered dispatches nothing during classification", async () => {
+      let messages = [userText("first")]
+      const { enforcer, dispatches } = harness({
+        getMessages: async () => ({ data: messages }),
+      })
+      messages = [assistantToolTurn()]
+      await enforcer.onEvent({ type: "session.inbox.enqueued", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).pendingInboxClassification).toBe(true)
+
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "pending inbox classification",
+      })
+      expect(dispatches).toHaveLength(0)
+
+      messages = [userText("real user message")]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).pendingInboxClassification).toBe(false)
+      expect(enforcer.getState(SESSION).continuationBlockReason).toBe("user-interruption")
+      expect(dispatches).toHaveLength(0)
+    })
+
+    test("#then a delivered message matching the injected directive exactly is an echo", async () => {
+      let messages = [assistantToolTurn()]
+      const { enforcer, dispatches } = harness({
+        getMessages: async () => ({ data: messages }),
+      })
+      await enforcer.handleIdle(SESSION)
+      expect(dispatches).toHaveLength(1)
+
+      messages = [userText(dispatches[0].text)]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+
+      const state = enforcer.getState(SESSION)
+      expect(state.continuationBlockReason).toBeUndefined()
+      expect(state.pendingInboxClassification).toBe(false)
+    })
+
+    test("#then a user quoting the directive marker plus extra text is an interruption", async () => {
+      let messages = [assistantToolTurn()]
+      const { enforcer, dispatches } = harness({
+        getMessages: async () => ({ data: messages }),
+      })
       await enforcer.handleIdle(SESSION)
 
-      enforcer.onEvent({ type: "session.inbox.enqueued", data: { sessionID: SESSION } })
+      messages = [userText(`${dispatches[0].text}\nand more from the user`)]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
 
       const state = enforcer.getState(SESSION)
       expect(state.continuationBlockReason).toBe("user-interruption")
       expect(state.continuationResponseObserved).toBe(false)
+      expect(state.pendingInboxClassification).toBe(false)
+    })
+
+    test("#then a delivered message differing from the directive is an interruption", async () => {
+      let messages = [assistantToolTurn()]
+      const { enforcer } = harness({
+        getMessages: async () => ({ data: messages }),
+      })
+      await enforcer.handleIdle(SESSION)
+
+      messages = [userText("please stop and do something else")]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+
+      const state = enforcer.getState(SESSION)
+      expect(state.continuationBlockReason).toBe("user-interruption")
+      expect(state.pendingInboxClassification).toBe(false)
+      expect(state.idleEdgeConsumed).toBe(false)
+    })
+
+    test("#then a transcript read failure during user classification fails closed to interruption", async () => {
+      const { enforcer } = harness({
+        getMessages: async () => { throw new Error("transcript unavailable") },
+      })
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+
+      const state = enforcer.getState(SESSION)
+      expect(state.continuationBlockReason).toBe("user-interruption")
+      expect(state.pendingInboxClassification).toBe(false)
+    })
+  })
+
+  describe("#given runtime background and recovery callbacks", () => {
+    test("#then a pending parent wake reported by hasBackgroundWork skips", async () => {
+      const { enforcer, dispatches } = harness({ hasBackgroundWork: () => true })
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "background work active",
+      })
+      expect(dispatches).toHaveLength(0)
+    })
+
+    test("#then a recovering session reported by isRecovering skips", async () => {
+      const { enforcer, dispatches } = harness({ isRecovering: () => true })
+      expect(enforcer.isCompactionGuardActive(SESSION)).toBe(true)
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "in recovery",
+      })
+      expect(dispatches).toHaveLength(0)
+    })
+  })
+
+  describe("#given transcript signals for the waiting guard", () => {
+    test("#then a pending tool turn blocks the internal prompt", async () => {
+      const messages = [{
+        type: "assistant",
+        finish: "tool-calls",
+        content: [{ type: "tool", tool: "read", state: { status: "pending" } }],
+      }]
+      const analysis = analyzeSessionMessages({ data: messages })
+      expect(analysis.hasPendingInternalTurn).toBe(true)
+
+      const { enforcer, dispatches } = harness({ getMessages: async () => ({ data: messages }) })
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "pending internal turn",
+      })
+      expect(dispatches).toHaveLength(0)
+    })
+
+    test("#then an in-flight Task tool blocks the internal prompt", async () => {
+      const messages = [{
+        type: "assistant",
+        finish: "tool-calls",
+        content: [{ type: "tool", tool: "Task", state: { status: "running" } }],
+      }]
+      const analysis = analyzeSessionMessages({ data: messages })
+      expect(analysis.hasPendingInternalTurn).toBe(true)
+
+      const { enforcer, dispatches } = harness({ getMessages: async () => ({ data: messages }) })
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "pending internal turn",
+      })
+      expect(dispatches).toHaveLength(0)
+    })
+
+    test("#then a background shell in the last assistant turn skips until its end is notified", async () => {
+      const backgroundPart = {
+        type: "tool",
+        tool: "shell",
+        state: { status: "completed" },
+        input: { background: true },
+      }
+      const waiting = [{ type: "assistant", finish: "stop", content: [backgroundPart] }]
+      const waitingAnalysis = analyzeSessionMessages({ data: waiting })
+      expect(waitingAnalysis.hasWaitingBackgroundTool).toBe(true)
+
+      const first = harness({ getMessages: async () => ({ data: waiting }) })
+      expect(await first.enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "waiting background tool",
+      })
+      expect(first.dispatches).toHaveLength(0)
+
+      const notified = [...waiting, userText("background shell finished")]
+      const notifiedAnalysis = analyzeSessionMessages({ data: notified })
+      expect(notifiedAnalysis.hasWaitingBackgroundTool).toBe(false)
+
+      const second = harness({ getMessages: async () => ({ data: notified }) })
+      const decision = await second.enforcer.handleIdle(SESSION)
+      expect(decision.action).toBe("continue")
+      expect(second.dispatches).toHaveLength(1)
+    })
+
+    test("#then a final assistant text gives no positive stop signal", async () => {
+      const messages = [{
+        type: "assistant",
+        finish: "stop",
+        content: [{ type: "text", text: "All done for now." }],
+      }]
+      expect(analyzeSessionMessages({ data: messages }).hasPositiveStopSignal).toBe(false)
+
+      const { enforcer, dispatches } = harness({ getMessages: async () => ({ data: messages }) })
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "no positive stop signal",
+      })
+      expect(dispatches).toHaveLength(0)
+    })
+
+    test("#then a tool-only assistant turn gives the positive stop signal", async () => {
+      const messages = [assistantToolTurn()]
+      expect(analyzeSessionMessages({ data: messages }).hasPositiveStopSignal).toBe(true)
+
+      const { enforcer, dispatches } = harness({ getMessages: async () => ({ data: messages }) })
+      expect((await enforcer.handleIdle(SESSION)).action).toBe("continue")
+      expect(dispatches).toHaveLength(1)
+    })
+
+    test("#then a transcript read failure fails closed on idle", async () => {
+      const { enforcer, dispatches } = harness({
+        getMessages: async () => { throw new Error("transcript unavailable") },
+      })
+      const decision = await enforcer.handleIdle(SESSION)
+      expect(decision.action).toBe("skip")
+      expect(dispatches).toHaveLength(0)
+    })
+  })
+
+  describe("#given genuine user interruption cleanup", () => {
+    test("#then a real user message clears terminal abort and error latches and allows continuation after progress", async () => {
+      let todos = [
+        { id: "t-1", content: "first", status: "pending", priority: "medium" },
+        { id: "t-2", content: "second", status: "pending", priority: "medium" },
+      ]
+      let messages = [assistantToolTurn()]
+      const { enforcer, dispatches } = harness({
+        readTodos: async () => todos,
+        getMessages: async () => ({ data: messages }),
+      })
+      await enforcer.onEvent({ type: "session.error", sessionID: SESSION, error: { message: "prompt is too long" } })
+      await enforcer.onEvent({ type: "session.error", sessionID: SESSION, error: { message: "invalid api key" } })
+      await enforcer.onEvent({ type: "session.execution.interrupted", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).tokenLimitDetected).toBe(true)
+      expect(enforcer.getState(SESSION).unrecoverableErrorDetected).toBe(true)
+      expect(enforcer.getState(SESSION).wasCancelled).toBe(true)
+
+      messages = [userText("a real follow-up from the user")]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+      const state = enforcer.getState(SESSION)
+      expect(state.tokenLimitDetected).toBe(false)
+      expect(state.unrecoverableErrorDetected).toBe(false)
+      expect(state.wasCancelled).toBe(false)
+      expect(state.abortDetectedAt).toBeUndefined()
+      expect(state.continuationBlockReason).toBe("user-interruption")
+      messages = [...messages, assistantToolTurn()]
+
+      expect((await enforcer.handleIdle(SESSION)).reason)
+        .toBe("continuation block reason: user-interruption")
+      todos = [
+        { id: "t-1", content: "first", status: "completed", priority: "medium" },
+        { id: "t-2", content: "second", status: "pending", priority: "medium" },
+      ]
+      expect((await enforcer.handleIdle(SESSION)).action).toBe("continue")
+      expect(dispatches).toHaveLength(1)
+    })
+  })
+
+  describe("#given the idle edge consumption latch", () => {
+    test("#then a second idle skips while the latch is active and activity re-arms it", async () => {
+      const { enforcer, dispatches, advance } = harness()
+      await enforcer.handleIdle(SESSION)
+      expect(dispatches).toHaveLength(1)
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(true)
+
+      advance(10_000)
+      expect(await enforcer.handleIdle(SESSION)).toEqual({
+        action: "skip",
+        reason: "idle edge already consumed",
+      })
+      expect(dispatches).toHaveLength(1)
+
+      await enforcer.onEvent({ type: "session.text.delta", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(false)
+
+      advance(10_000)
+      expect((await enforcer.handleIdle(SESSION)).action).toBe("continue")
+      expect(dispatches).toHaveLength(2)
+    })
+
+    test("#then an echoed directive does not release the latch but a genuine user does", async () => {
+      let messages = [assistantToolTurn()]
+      const { enforcer } = harness({ getMessages: async () => ({ data: messages }) })
+      await enforcer.handleIdle(SESSION)
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(true)
+
+      messages = [userText(enforcer.getState(SESSION).lastInjectedText)]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(true)
+
+      messages = [userText("genuine follow-up")]
+      await enforcer.onEvent({ type: "session.inbox.delivered", data: { sessionID: SESSION } })
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(false)
+    })
+
+    test("#then an interrupted session resets epoch bookkeeping and latches", async () => {
+      const { enforcer } = harness()
+      await enforcer.handleIdle(SESSION)
+      const state = enforcer.getState(SESSION)
+      state.consecutiveFailures = 2
+      state.stagnationCount = 2
+      state.continuationBlockReason = "directive-response"
+      state.idleEdgeConsumed = true
+
+      await enforcer.onEvent({ type: "session.execution.interrupted", data: { sessionID: SESSION } })
+
+      expect(state.lastInjectedAt).toBeUndefined()
+      expect(state.stagnationCount).toBe(0)
+      expect(state.consecutiveFailures).toBe(0)
+      expect(state.continuationBlockReason).toBeUndefined()
+      expect(state.idleEdgeConsumed).toBe(false)
+      expect(state.wasCancelled).toBe(true)
+      expect(state.abortDetectedAt).toBe(1_000_000)
+    })
+
+    test("#then clear releases the latch state", async () => {
+      const { enforcer } = harness()
+      await enforcer.handleIdle(SESSION)
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(true)
+      enforcer.clear(SESSION)
+      expect(enforcer.getState(SESSION).idleEdgeConsumed).toBe(false)
     })
   })
 
@@ -276,7 +624,7 @@ describe("#given the todo-continuation enforcer", () => {
       const dispatched = new Promise((resolve) => { resolveDispatched = resolve })
       const enforcer = createNativeTodoContinuationEnforcer({
         readTodos: async () => [todo()],
-        getMessages: async () => ({ data: [assistantText()] }),
+        getMessages: async () => ({ data: [assistantToolTurn()] }),
         resolveAgent: async () => "sisyphus",
         dispatch: async (input) => { dispatches.push(input); resolveDispatched() },
         countdownMs: 2000,

@@ -40,28 +40,27 @@ test("a shared incident registry collapses preemptive and reactive compaction re
   expect(compacted).toEqual([{ sessionID: "ses_1" }])
 })
 
-test("idle gate normalizes status idle and prevents duplicate continuation delivery", async () => {
-  const times = [1000, 1100, 1600, 2200]
+test("idle gate normalizes idle edges and keeps the 500ms dedupe secondary to the enforcer latch", async () => {
+  const times = [1000, 1100, 1200, 1400]
   const gate = createNativeIdleGate({ now: () => times.shift() })
-  const delivered = []
-  const continuation = createNativeIdleContinuations({
-    session: { synthetic: async (input) => { delivered.push(input) } },
-    backgroundManager: { activeCount: () => 2 },
-    resolveAgent: async () => "atlas",
-  })
 
+  // Three staggered idle-shaped events for one session with no activity in
+  // between collapse to one useful edge (the enforcer's idleEdgeConsumed latch
+  // is the primary idempotency; this window is only the secondary guard).
+  const accepted = []
   for (const event of [
     { type: "session.status", properties: { sessionID: "ses_1", status: "idle" } },
     { type: "session.idle", properties: { sessionID: "ses_1" } },
-    { type: "session.idle", properties: { sessionID: "ses_2" } },
-    { type: "session.execution.succeeded", data: { sessionID: "ses_3" } },
+    { type: "session.execution.succeeded", data: { sessionID: "ses_1" } },
   ]) {
     const normalized = gate.accept(event)
-    if (normalized) await continuation.handle(normalized)
+    if (normalized) accepted.push(normalized)
   }
+  expect(accepted).toEqual([{ type: "session.idle", sessionID: "ses_1" }])
 
-  expect(delivered).toHaveLength(3)
-  expect(delivered[0]).toMatchObject({ sessionID: "ses_1" })
-  expect(delivered[1]).toMatchObject({ sessionID: "ses_2" })
-  expect(delivered[2]).toMatchObject({ sessionID: "ses_3" })
+  // Activity in between (represented by clearing the gate's recent-edge memory)
+  // opens a fresh edge for the same session.
+  gate.clear("ses_1")
+  const afterActivity = gate.accept({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } })
+  expect(afterActivity).toEqual({ type: "session.idle", sessionID: "ses_1" })
 })

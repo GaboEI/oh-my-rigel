@@ -50,6 +50,17 @@ function skip(reason) {
  *   part was observed in the latest turn.
  * @param {boolean} [snapshot.isLastAssistantAborted] Latest assistant message
  *   ended in an abort error.
+ * @param {string} [snapshot.continuationBlockReason] Turn-boundary pause reason.
+ * @param {boolean} [snapshot.pendingInboxClassification] Inbox text not yet
+ *   classified against the injected directive.
+ * @param {boolean} [snapshot.hasPendingInternalTurn] Latest assistant turn is
+ *   not settled for an internal prompt.
+ * @param {boolean} [snapshot.hasWaitingBackgroundTool] A background shell tool
+ *   in the last assistant turn has no later completion notification.
+ * @param {boolean} [snapshot.isDelegatedChild] The session is a delegated child.
+ * @param {boolean} [snapshot.idleEdgeConsumed] The idle edge already dispatched.
+ * @param {boolean} [snapshot.hasPositiveStopSignal] Latest assistant turn ran
+ *   tools and left no final text to the user.
  * @param {boolean} [snapshot.isCompactionGuardActive] The post-compaction guard
  *   is still armed for the current epoch.
  * @param {string[]} [snapshot.skipAgents] Agents that must never be continued.
@@ -71,6 +82,13 @@ export function decideTodoContinuation(snapshot = {}) {
     hasPendingQuestion = false,
     isLastAssistantAborted = false,
     hasUnansweredQuestion = false,
+    continuationBlockReason,
+    pendingInboxClassification = false,
+    hasPendingInternalTurn = false,
+    hasWaitingBackgroundTool = false,
+    isDelegatedChild = false,
+    idleEdgeConsumed = false,
+    hasPositiveStopSignal,
     isCompactionGuardActive = false,
     skipAgents,
     resolvedAgent,
@@ -93,10 +111,21 @@ export function decideTodoContinuation(snapshot = {}) {
     return skip("abort detected")
   }
 
+  const effectiveContinuationBlockReason = continuationBlockReason ?? state.continuationBlockReason
+  if (effectiveContinuationBlockReason) {
+    return skip(`continuation block reason: ${effectiveContinuationBlockReason}`)
+  }
+
   // 7-9: externally resolved blockers.
   if (hasBackgroundWork) return skip("background work active")
   if (hasPendingQuestion || hasUnansweredQuestion) return skip("pending question")
   if (isLastAssistantAborted) return skip("last assistant message aborted")
+  if (hasPendingInternalTurn) return skip("pending internal turn")
+  if (hasWaitingBackgroundTool) return skip("waiting background tool")
+  if (isDelegatedChild) return skip("delegated child")
+  if (pendingInboxClassification || state.pendingInboxClassification) {
+    return skip("pending inbox classification")
+  }
 
   // 10-11: nothing to continue.
   if (!Array.isArray(todos) || todos.length === 0) return skip("no todos")
@@ -126,6 +155,12 @@ export function decideTodoContinuation(snapshot = {}) {
 
   // 18: no progress across MAX_STAGNATION_COUNT observations.
   if (stagnationCount >= MAX_STAGNATION_COUNT) return skip("stagnation limit")
+
+  // 19: the idle edge already dispatched and no genuine activity re-armed it.
+  if (idleEdgeConsumed || state.idleEdgeConsumed) return skip("idle edge already consumed")
+
+  // 20: no positive stop signal (last assistant turn with tools and no final text).
+  if (hasPositiveStopSignal === false) return skip("no positive stop signal")
 
   return { action: "continue", reason: "ok" }
 }

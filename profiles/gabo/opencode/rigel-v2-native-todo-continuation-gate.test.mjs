@@ -505,6 +505,60 @@ describe("#given the V2 todo-continuation decision gate", () => {
     })
   })
 
+  describe("#given the waiting-guard reasons", () => {
+    test("#then every blocking condition has its own traceable reason", () => {
+      // given
+      const cases = [
+        [{ continuationBlockReason: "user-interruption" }, "continuation block reason: user-interruption"],
+        [{ pendingInboxClassification: true }, "pending inbox classification"],
+        [{ hasPendingInternalTurn: true }, "pending internal turn"],
+        [{ hasWaitingBackgroundTool: true }, "waiting background tool"],
+        [{ isDelegatedChild: true }, "delegated child"],
+        [{ idleEdgeConsumed: true }, "idle edge already consumed"],
+        [{ hasPositiveStopSignal: false }, "no positive stop signal"],
+      ]
+      // when / then
+      for (const [overrides, reason] of cases) {
+        expect(decideTodoContinuation(baseSnapshot(overrides))).toEqual({ action: "skip", reason })
+      }
+    })
+
+    test("#then state-carried waiting flags also skip", () => {
+      // given
+      const snapshot = baseSnapshot({
+        state: {
+          continuationBlockReason: "directive-response",
+          pendingInboxClassification: true,
+          idleEdgeConsumed: true,
+        },
+      })
+      // when / then
+      expect(decideTodoContinuation(snapshot).reason).toBe("continuation block reason: directive-response")
+      expect(decideTodoContinuation(baseSnapshot({ state: { pendingInboxClassification: true } })).reason)
+        .toBe("pending inbox classification")
+      expect(decideTodoContinuation(baseSnapshot({ state: { idleEdgeConsumed: true } })).reason)
+        .toBe("idle edge already consumed")
+    })
+
+    test("#then an explicit positive stop signal continues and an omitted one is tolerated", () => {
+      // given
+      const explicit = baseSnapshot({ hasPositiveStopSignal: true })
+      const omitted = baseSnapshot()
+      // when / then
+      expect(decideTodoContinuation(explicit)).toEqual({ action: "continue", reason: "ok" })
+      expect(decideTodoContinuation(omitted)).toEqual({ action: "continue", reason: "ok" })
+    })
+
+    test("#then token limit and cancellation are never overridden by a positive stop signal", () => {
+      // given
+      const tokenLimited = baseSnapshot({ state: { tokenLimitDetected: true }, hasPositiveStopSignal: true })
+      const cancelled = baseSnapshot({ state: { wasCancelled: true }, hasPositiveStopSignal: true })
+      // when / then
+      expect(decideTodoContinuation(tokenLimited).reason).toBe("token limit detected")
+      expect(decideTodoContinuation(cancelled).reason).toBe("session was cancelled")
+    })
+  })
+
   describe("#given overlapping blockers", () => {
     test("#then the earliest gate in the order wins", () => {
       // given

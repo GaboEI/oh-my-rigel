@@ -63,6 +63,9 @@ function createInitialState() {
     awaitingPostInjectionProgressCheck: false,
     continuationResponseObserved: false,
     continuationBlockReason: undefined,
+    pendingInboxClassification: false,
+    idleEdgeConsumed: false,
+    lastInjectedText: undefined,
     pendingUserMessageID: undefined,
     inFlight: false,
     allTodosCompletedAt: undefined,
@@ -183,6 +186,7 @@ export function createNativeTodoContinuationState() {
       state.continuationResponseObserved = false
       state.continuationBlockReason = undefined
       state.pendingUserMessageID = undefined
+      state.lastInjectedText = undefined
       return {
         previousIncompleteCount,
         previousStagnationCount,
@@ -235,6 +239,7 @@ export function createNativeTodoContinuationState() {
     state.continuationResponseObserved = false
     state.continuationBlockReason = undefined
     state.pendingUserMessageID = undefined
+    state.lastInjectedText = undefined
     state.allTodosCompletedAt = undefined
     trackedSession.lastCompletedCount = undefined
     trackedSession.lastTodoSnapshot = undefined
