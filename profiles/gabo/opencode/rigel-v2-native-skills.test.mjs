@@ -29,6 +29,16 @@ function makeRoot() {
   return root
 }
 
+// Production canonicalizes with realpathSync.native, which expands 8.3 short
+// names on Windows. Mirror that exactly in expectations; plain realpath does not.
+function canonicalPath(candidate) {
+  try {
+    return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(candidate) : fs.realpathSync(candidate)
+  } catch {
+    return path.resolve(candidate)
+  }
+}
+
 afterEach(() => {
   for (const root of temporaryRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
@@ -287,7 +297,7 @@ describe("#given the V2 native skill surface", () => {
     }
     const registry = await registerNativeSkills(context, { directory: projectDir, home, env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") } })
     expect(registry.skills.map((skill) => skill.name).sort()).toEqual(["alpha", "host-skill"])
-    expect(added).toEqual([{ id: "alpha", name: "alpha", description: "Alpha skill", path: path.join(projectDir, ".agents/skills/alpha", "SKILL.md"), content: "ALPHA_BODY" }])
+    expect(added).toEqual([{ id: "alpha", name: "alpha", description: "Alpha skill", path: canonicalPath(path.join(projectDir, ".agents/skills/alpha", "SKILL.md")), content: "ALPHA_BODY" }])
     expect(registry.registered).toEqual(["alpha"])
   })
 
@@ -362,7 +372,7 @@ describe("#given the V2 native skill surface", () => {
       options: { skillsHome: root, skillsEnv: { HOME: root, XDG_CONFIG_HOME: path.join(root, "empty") } },
     }
     await registerNativeSkills(context, { directory: projectDir, home: root, env: { HOME: root, XDG_CONFIG_HOME: path.join(root, "empty") } })
-    expect(sources).toEqual([{ type: "embedded", skill: { id: "beta", name: "beta", description: "Beta", path: path.join(projectDir, ".agents/skills/beta", "SKILL.md"), content: "BETA_BODY" } }])
+    expect(sources).toEqual([{ type: "embedded", skill: { id: "beta", name: "beta", description: "Beta", path: canonicalPath(path.join(projectDir, ".agents/skills/beta", "SKILL.md")), content: "BETA_BODY" } }])
   })
 })
 
