@@ -153,7 +153,7 @@ export const CATEGORY_MODEL_CHAINS = {
     { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-sonnet-5-5", variant: "medium" },
     { providers: ["xiaomi", "opencode-go"], model: "mimo-v2.6-pro", variant: "max" },
     { providers: ["xai", "github-copilot", "opencode-go"], model: "grok-4.7", variant: "xhigh" },
-    { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-5.6-terra", variant: "high" },
+    { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-5.6-sol", variant: "medium" },
     { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-sonnet-5", variant: "low" },
     { providers: ["qwen-token-plan", "alibaba-token-plan", "qwen-token-plan-cn", "alibaba-token-plan-cn"], model: "qwen3.8-max-preview", variant: "max" },
     { providers: ["deepseek", "opencode-go"], model: "deepseek-v4-pro", variant: "max" },

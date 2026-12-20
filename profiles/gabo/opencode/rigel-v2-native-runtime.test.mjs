@@ -574,10 +574,10 @@ test("native runtime seeds a category child so a pre-request failure still falls
       reload: async () => {},
     },
     // The category chain's first reachable rung is opencode-go/mimo-v2.6-pro;
-    // the next reachable rung is openai/gpt-5.6-terra (cross-provider).
+    // the next reachable rung is openai/gpt-5.6-sol (cross-provider).
     model: { list: async () => ({ data: [
       { providerID: "opencode-go", id: "mimo-v2.6-pro", enabled: true },
-      { providerID: "openai", id: "gpt-5.6-terra", enabled: true },
+      { providerID: "openai", id: "gpt-5.6-sol", enabled: true },
     ] }) },
     event: { subscribe: feed.subscribe },
     session: {
@@ -603,7 +603,7 @@ test("native runtime seeds a category child so a pre-request failure still falls
   feed.push({ type: "session.execution.failed", data: { sessionID: "ses_category_child" } })
   await Promise.race([consumed, new Promise((resolve) => setTimeout(() => resolve("timeout"), 2000))])
   expect(switched).toEqual([
-    { sessionID: "ses_category_child", model: { providerID: "openai", id: "gpt-5.6-terra" } },
+    { sessionID: "ses_category_child", model: { providerID: "openai", id: "gpt-5.6-sol" } },
   ])
   await dispose()
 })
