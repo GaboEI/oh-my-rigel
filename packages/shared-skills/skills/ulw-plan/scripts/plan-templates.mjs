@@ -147,10 +147,10 @@ Your next move: <fill - e.g. approve, or run a high-accuracy review>. Full execu
 
 ## Execution strategy
 ### Parallel execution waves
-> Target 5-8 todos per wave. Fewer than 3 (except the final) means you under-split.
+> Size each wave by independence, never by a todo count: every todo whose writes touch no shared file or state can run in the same wave; todos that write the same file or shared state serialize, and any todo whose parts are independent splits. Never add retry, timeout, lock, skip, or cap machinery to work around a shared write — serialize or merge it, and add such a mechanism only when an evidenced cause requires it.
 
 ### Dependency matrix
-| Todo | Depends on | Blocks | Can parallelize with |
+| Todo | Writes (files, shared state) | Depends on (reason) | Blocks |
 | --- | --- | --- | --- |
 
 ## Todos

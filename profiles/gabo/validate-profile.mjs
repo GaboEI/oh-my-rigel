@@ -3,12 +3,23 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { deriveNativeGates } from "./opencode/rigel-v2-native-config.mjs"
+import { auditSkillReferences, formatFinding } from "./skill-reference-audit.mjs"
 
 const root = dirname(fileURLToPath(import.meta.url))
 const readJson = (relativePath) => JSON.parse(readFileSync(join(root, relativePath), "utf8"))
 const fail = (message) => {
   console.error(`gabo profile validation failed: ${message}`)
   process.exit(1)
+}
+
+const cliArgs = process.argv.slice(2)
+if (cliArgs[0] === "--check-references-only") {
+  const target = cliArgs[1]
+  if (!target) fail("--check-references-only requires a directory")
+  const findings = auditSkillReferences(target)
+  for (const finding of findings) console.error(formatFinding(finding))
+  console.log(`SKILL_REFERENCE_AUDIT findings=${findings.length}`)
+  process.exit(findings.length === 0 ? 0 : 1)
 }
 
 const omo = readJson("omo.jsonc")
@@ -228,4 +239,8 @@ for (const relativeDir of ["opencode", "opencode/tools"]) {
   }
 }
 
+const referenceFindings = auditSkillReferences(root)
+if (referenceFindings.length > 0) {
+  fail(`skill references must resolve to shipped skills, agents, or categories:\n${referenceFindings.map(formatFinding).join("\n")}`)
+}
 console.log("gabo profile validation passed")

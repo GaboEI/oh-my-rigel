@@ -155,14 +155,14 @@ While background agents are running, use direct tools:
 
 \`\`\`typescript
 // Find definition(s)
-LspGotoDefinition(filePath, line, character)  // Where is it defined?
+lsp_goto_definition(filePath, line, character)  // Where is it defined?
 
 // Find ALL usages across workspace
-LspFindReferences(filePath, line, character, includeDeclaration=true)
+lsp_find_references(filePath, line, character, includeDeclaration=true)
 
 // Get file structure
-LspDocumentSymbols(filePath)  // Hierarchical outline
-LspWorkspaceSymbols(filePath, query="[target_symbol]")  // Search by name
+lsp_symbols(filePath, scope: "document")  // Hierarchical outline
+lsp_symbols(filePath, scope: "workspace", query="[target_symbol]")  // Search by name
 
 // Get current diagnostics
 lsp_diagnostics(filePath)  // Errors, warnings before we start
@@ -585,8 +585,8 @@ You already know these tools. Use them intelligently:
 
 ## LSP Tools
 Leverage LSP tools for precision analysis. Key patterns:
-- **Understand before changing**: \`LspGotoDefinition\` to grasp context
-- **Impact analysis**: \`LspFindReferences\` to map all usages before modification
+- **Understand before changing**: \`lsp_goto_definition\` to grasp context
+- **Impact analysis**: \`lsp_find_references\` to map all usages before modification
 - **Safe refactoring**: \`lsp_prepare_rename\` → \`lsp_rename\` for symbol renames
 - **Continuous verification**: \`lsp_diagnostics\` after every change
 
@@ -647,7 +647,7 @@ Read the Team Staffing Recommendation from Phase 4. If any required field is mis
 
 Then choose the path:
 
-- **Team path (5.1-T)**: when the plan recommends \`team\` AND \`file_independent_steps >= 3\`. Members execute in parallel, Lead orchestrates, a \`deep\` verifier lives outside the team.
+- **Team path (5.1-T)**: when the plan recommends \`team\` AND \`file_independent_steps >= 3\`. Members execute in parallel, Lead orchestrates, a \`deep-high\` verifier lives outside the team.
 - **Legacy path (5.1-L)**: otherwise. Use the original 5.1 / 5.2 / 5.3 flow from above.
 
 Record the chosen path in the TodoWrite list.
@@ -657,30 +657,26 @@ Record the chosen path in the TodoWrite list.
 **Precondition checks** (fail hard if any step fails):
 
 1. Load the \`team-mode\` skill via the \`skill\` tool for lifecycle, message protocol, and limits.
-2. Call \`team_list\` and verify no active \`refactor-squad\` run exists; if one does, shutdown + delete the orphan before proceeding.
-3. If \`~/.omo/teams/refactor-squad/config.json\` is missing, write it using the spec below.
+2. Call \`team_list()\` and verify no active \`refactor-squad\` run exists; if one does, shut down + delete the orphan before proceeding: \`team_shutdown_request({ team_name: "refactor-squad" })\`, \`team_approve_shutdown({ team_name: "refactor-squad" })\`, \`team_delete({ team_name: "refactor-squad" })\`.
+3. Use the **Team roster** below as the \`members\` array when creating the team — V2 declares members inline, with no \`~/.omo/teams/*/config.json\` file.
 
-**Team spec** (\`~/.omo/teams/refactor-squad/config.json\`):
+**Team roster** (passed as \`team_create({ team_name: "refactor-squad", members })\`):
 
 \`\`\`json
-{
-  "name": "refactor-squad",
-  "lead": { "kind": "subagent_type", "subagent_type": "sisyphus" },
-  "members": [
-    {
-      "kind": "category",
-      "category": "quick",
-      "prompt": "You handle mechanical refactoring steps (LSP rename, extract variable, inline, simple move, signature change). Use LSP tools for correctness. Apply the task description's per-step instructions verbatim — no scope expansion. After edits, run lsp_diagnostics on touched files. Report via team_send_message(teamRunId=<id>, to=\"lead\", summary=<files touched>, body=<lsp status + diff summary>) + team_task_update(status=completed). Never run tests — the external verifier handles that. Never git add, never --continue."
-    },
-    { "kind": "category", "category": "quick", "prompt": "Same contract as peer quick worker." },
-    {
-      "kind": "category",
-      "category": "unspecified-low",
-      "prompt": "You handle logic-preserving refactors that need reasoning (extract function, restructure conditional, pattern transformation, cross-file API change). Read the task description's plan step carefully. Use the ast-grep skill helper or sg CLI to preview structural rewrites first, review the preview, then execute. If the step is ambiguous or would require out-of-scope changes, STOP and send team_send_message(teamRunId=<id>, to=\"lead\", summary=\"UNCLEAR\", body=<reason>) + team_task_update(status=pending). Same reporting contract as peer quick workers. Never run tests."
-    },
-    { "kind": "category", "category": "unspecified-low", "prompt": "Same contract as peer unspecified-low worker." }
-  ]
-}
+[
+  {
+    "name": "quick-1",
+    "category": "quick",
+    "prompt": "You handle mechanical refactoring steps (LSP rename, extract variable, inline, simple move, signature change). Use LSP tools for correctness. Apply the task description's per-step instructions verbatim — no scope expansion. After edits, run lsp_diagnostics on touched files. Report via team_send_message({ team_name: \"refactor-squad\", to: \"lead\", message: <files touched + lsp status + diff summary> }) + team_task_update({ team_name: \"refactor-squad\", task: { id: <task id>, status: \"completed\" } }). Never run tests — the external verifier handles that. Never git add, never --continue."
+  },
+  { "name": "quick-2", "category": "quick", "prompt": "Same contract as peer quick worker." },
+  {
+    "name": "logic-1",
+    "category": "unspecified-low",
+    "prompt": "You handle logic-preserving refactors that need reasoning (extract function, restructure conditional, pattern transformation, cross-file API change). Read the task description's plan step carefully. Use the ast-grep skill helper or sg CLI to preview structural rewrites first, review the preview, then execute. If the step is ambiguous or would require out-of-scope changes, STOP and send team_send_message({ team_name: \"refactor-squad\", to: \"lead\", message: \"UNCLEAR: \" + <reason> }) + team_task_update({ team_name: \"refactor-squad\", task: { id: <task id>, status: \"pending\" } }). Same reporting contract as peer quick workers. Never run tests."
+  },
+  { "name": "logic-2", "category": "unspecified-low", "prompt": "Same contract as peer unspecified-low worker." }
+]
 \`\`\`
 
 Rationale for this composition:
@@ -690,30 +686,28 @@ Rationale for this composition:
 
 **Team lifecycle** (one team, reused until Phase 6 cleanup):
 
-1. \`team_create(teamName="refactor-squad")\`. Record \`teamRunId\`.
-2. Broadcast the refactor Intent Card ONCE (keep task descriptions slim):
+1. \`team_create({ team_name: "refactor-squad", members })\` using the **Team roster** above as \`members\`. Every team call is keyed by \`team_name\`; there is no run id to record.
+2. Broadcast the refactor Intent Card ONCE (keep task descriptions slim; omit \`to\` to broadcast to every member):
    \`\`\`
-   team_send_message(
-     teamRunId=<id>, to="*", kind="announcement",
-     summary="refactor-intent",
-     body=<codemap summary + constraints + established patterns from Phase 2>
-   )
+   team_send_message({
+     team_name: "refactor-squad",
+     message: "refactor-intent: " + <codemap summary + constraints + established patterns from Phase 2>
+   })
    \`\`\`
 3. Broadcast the verification spec ONCE:
    \`\`\`
-   team_send_message(
-     teamRunId=<id>, to="*", kind="announcement",
-     summary="verify-spec",
-     body=<exact test/typecheck/lint commands + expected pass counts + regression indicators from Phase 3.4>
-   )
+   team_send_message({
+     team_name: "refactor-squad",
+     message: "verify-spec: " + <exact test/typecheck/lint commands + expected pass counts + regression indicators from Phase 3.4>
+   })
    \`\`\`
-4. For each plan step, \`team_task_create(teamRunId=<id>, subject="refactor step <N>: <short>", description=<per-step instructions from plan, including target files and line ranges, rollback strategy>, blockedBy=<from plan's per_step_assignment>)\`.
+4. For each plan step, \`team_task_create({ team_name: "refactor-squad", task: { subject: "refactor step <N>: <short>", description: <per-step instructions from plan, including target files and line ranges, rollback strategy>, blockedBy: <from plan's per_step_assignment> } })\`.
 
 **Lead monitoring loop**:
 
 While any team task is \`pending | claimed | in_progress\`:
 
-- Wait for \`<system-reminder>\` or member messages. Avoid tight polling; a single \`team_status\` check is acceptable if no notification arrives within roughly 10 seconds of expected completion.
+- Wait for \`<system-reminder>\` or member messages. Avoid tight polling; a single \`team_status({ team_name: "refactor-squad" })\` check is acceptable if no notification arrives within roughly 10 seconds of expected completion.
 - On a worker completion report, immediately dispatch an **external verifier** — verification runs OUTSIDE the team because team-member category routing downcasts to the category worker:
   \`\`\`
   task(
@@ -724,10 +718,10 @@ While any team task is \`pending | claimed | in_progress\`:
     prompt=<files touched + verify-spec commands + instruction to return "PASS" or "FAIL:<failing test + specific error + suggested revert hunks>">
   )
   \`\`\`
-  If \`deep\` is unavailable, fall back to \`category="unspecified-high"\`. Do not create a commit checkpoint until the verifier returns PASS.
+  If \`deep-high\` is unavailable, fall back to \`category="unspecified-high"\`. Do not create a commit checkpoint until the verifier returns PASS.
 - On a verifier PASS: make the commit checkpoint for that step (see original 5.3). Proceed.
 - On a verifier FAIL: Lead decides:
-  - **Retry with fix hint**: \`team_task_update(status=pending)\` on the original step + \`team_send_message(teamRunId=<id>, to=<original member>, summary="retry", body=<specific failure from verifier>)\`. Runtime reassigns.
+  - **Retry with fix hint**: \`team_task_update({ team_name: "refactor-squad", task: { id: <task id>, status: "pending" } })\` on the original step + \`team_send_message({ team_name: "refactor-squad", to: <original member>, message: "retry: " + <specific failure from verifier> })\`. Runtime reassigns.
   - **Escalate**: after three FAIL cycles on the same step, STOP and consult the user with full evidence.
 - On a member UNCLEAR message: re-harvest context via a targeted \`task()\` outside the team, broadcast an updated Intent Card fragment, then reassign.
 
@@ -737,13 +731,13 @@ Proceed to Phase 6 only when every team task is \`completed\` AND every paired v
 
 If Phase 5 used the team path, dismantle \`refactor-squad\` BEFORE producing the 6.6 summary. Every exit path — success, escalation, abort — must cleanup; orphan teams poison the next session's precondition check.
 
-1. \`team_shutdown_request\` for each member, then \`team_approve_shutdown\` if members do not self-approve within a reasonable window.
-2. \`team_delete(teamRunId=<id>)\`.
-3. \`team_list\` to confirm no residual \`refactor-squad\` run.
+1. \`team_shutdown_request({ team_name: "refactor-squad" })\` for each member, then \`team_approve_shutdown({ team_name: "refactor-squad" })\` if members do not self-approve within a reasonable window.
+2. \`team_delete({ team_name: "refactor-squad" })\`.
+3. \`team_list()\` to confirm no residual \`refactor-squad\` run.
 
-The \`~/.omo/teams/refactor-squad/config.json\` declaration stays on disk; next session reuses it.
+The **Team roster** in this addendum is reused next session.
 
-Append to the 6.6 summary a "Dispatch path" line and, when team path was used, team metrics (teamRunId, tasks created, verifier runs, team lifetime).
+Append to the 6.6 summary a "Dispatch path" line and, when team path was used, team metrics (team name, tasks created, verifier runs, team lifetime).
 
 ## MUST NOT (team mode)
 
@@ -751,5 +745,5 @@ Append to the 6.6 summary a "Dispatch path" line and, when team path was used, t
 - Do not inline the Intent Card or verify-spec into task descriptions — rely on the broadcasts.
 - Do not recreate the team mid-session.
 - Do not run tests from Lead — the external verifier owns that lane.
-- Do not put \`oracle\` / \`librarian\` / \`deep\` into the team spec — curated read-only agents are team-ineligible, and \`deep\` under category routing downcasts to the category worker. Use them via \`task()\` outside the team when needed.
+- Do not put \`oracle\` / \`librarian\` / \`deep-high\` into the Team roster — curated read-only agents are team-ineligible, and \`deep-high\` under category routing downcasts to the category worker. Use them via \`task()\` outside the team when needed.
 `

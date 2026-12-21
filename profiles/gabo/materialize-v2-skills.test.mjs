@@ -25,7 +25,7 @@ const projectSkillsDir = path.join(repoRoot, ".agents/skills")
 const AUTHORIZED_SHARED = [
   "debugging", "frontend", "git-master", "remove-ai-slops", "visual-qa",
   "review-work", "init-deep", "ulw-plan", "ulw-research", "ulw-execute",
-  "ast-grep", "coding-agent-sessions", "data-scientist", "lsp-setup", "programming", "refactor",
+  "ast-grep", "coding-agent-sessions", "data-scientist", "lsp-setup", "programming", "refactor", "eval-integrity",
 ]
 const NOT_DELIVERED = ["browser", "ultimate-browsing"]
 const RIGEL_KIT_COUNT = 14
@@ -84,6 +84,15 @@ describe("#given the shared-pool skill delivery", () => {
 
     const sharedManaged = state.managed.filter((entry) => entry.kind === "shared").map((entry) => entry.name).sort()
     expect(sharedManaged).toEqual([...AUTHORIZED_SHARED].sort())
+    const policySkillNames = Object.values(
+      JSON.parse(fs.readFileSync(manifestFile, "utf8")).skillPolicy ?? {},
+    ).flatMap((entry) => (Array.isArray(entry) ? entry : []))
+    expect(sharedManaged).toContain("eval-integrity")
+    expect(sharedManaged).not.toContain("playwright")
+    expect(policySkillNames).not.toContain("playwright")
+    expect(fs.existsSync(path.join(skillsRoot(home), "playwright"))).toBe(false)
+    expect(state.managed.some((entry) => entry.name === "playwright")).toBe(false)
+    expect(state.preserved).not.toContain("playwright")
     const projectAlignedManaged = state.managed.filter((entry) => entry.kind === "project-aligned").map((entry) => entry.name).sort()
     expect(projectAlignedManaged).toEqual([...PROJECT_ALIGNED].sort())
     expect(out.linked).toHaveLength(EXPECTED_LINKED_COUNT)

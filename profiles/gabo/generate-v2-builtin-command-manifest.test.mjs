@@ -43,3 +43,48 @@ test("#given native command templates #when generated #then operational examples
     }
   }
 })
+
+test("#given generated command templates #when emitted #then legacy team and LSP example tokens are absent", () => {
+  const forbidden = [
+    "teamRunId",
+    "teamName",
+    "LspGotoDefinition",
+    "LspFindReferences",
+    "LspDocumentSymbols",
+    "LspWorkspaceSymbols",
+    'kind="announcement"',
+  ]
+  for (const [name, entry] of Object.entries(buildBuiltinCommandManifest().commands)) {
+    for (const [variant, template] of [["template", entry.template], ["teamModeTemplate", entry.teamModeTemplate]]) {
+      for (const token of forbidden) {
+        expect(template, `${name}.${variant} must not contain ${token}`).not.toContain(token)
+      }
+    }
+  }
+})
+
+test("#given generated command templates #when emitted #then LSP symbol examples carry a valid scope", () => {
+  for (const [name, entry] of Object.entries(buildBuiltinCommandManifest().commands)) {
+    for (const template of [entry.template, entry.teamModeTemplate]) {
+      if (!template.includes("lsp_symbols")) continue
+      expect(template, `${name} must use a document scope`).toContain('lsp_symbols(filePath, scope: "document")')
+      expect(template, `${name} must use a workspace scope`).toContain('lsp_symbols(filePath, scope: "workspace"')
+    }
+  }
+})
+
+test("#given generated command templates #when emitted #then no placeholder is double-wrapped", () => {
+  for (const [name, entry] of Object.entries(buildBuiltinCommandManifest().commands)) {
+    for (const template of [entry.template, entry.teamModeTemplate]) {
+      expect(template, name).not.toContain("<<")
+    }
+  }
+})
+
+test("#given team-mode command templates #when generated #then they use the native V2 team call signatures", () => {
+  for (const name of ["refactor", "remove-ai-slops"]) {
+    const template = buildBuiltinCommandManifest().commands[name].teamModeTemplate
+    expect(template, name).toContain("team_create({ team_name:")
+    expect(template, name).toContain("team_send_message({ team_name:")
+  }
+})

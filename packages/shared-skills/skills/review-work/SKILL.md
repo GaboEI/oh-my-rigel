@@ -123,6 +123,8 @@ For GOAL, CONSTRAINTS, BACKGROUND - review the full conversation history. The us
 
 You are the QA lane. Do not delegate hands-on QA to a sub-agent: the orchestrator owns the real-surface proof, exactly as the ulw-loop final gate records `manualQa` under the main session.
 
+**Exception — inside a `ulw-execute` run:** the ulw-execute orchestrator never verifies QA itself, so delegate the Phase 1 Manual QA lane to a spawned worker (never the implementer) and consume its artifact-backed QA matrix as the QA lane. The gate reviewer stays independent of both the executor and that QA worker. If the delegated QA cannot run or returns no artifact-backed rows, record the Manual QA lane `INCONCLUSIVE` — never self-run QA to fill the gap, and never count that lane as PASS.
+
 1. **Reuse first.** If this session already captured real-surface evidence for the FINAL tree (an ultrawork or ulw-loop evidence directory, a `visual-qa` verdict on this same build), consume it as QA rows instead of re-running. A fix committed after a capture stales that capture: re-run the rows it covered.
 2. **Pick the channel that faithfully exercises the surface** and capture the artifact:
    - HTTP: `curl -i` (or an API request context) - status line, headers, body.
@@ -237,7 +239,7 @@ Store the lane verdicts independently:
 
 | Lane | Verdict | Notes |
 |------|---------|-------|
-| Manual QA (Phase 1) | PASS/FAIL | rows, artifact paths |
+| Manual QA (Phase 1) | PASS/FAIL/INCONCLUSIVE | rows, artifact paths |
 | Gate review | pending/APPROVE/REJECT/INCONCLUSIVE | - |
 
 If the reviewer stays silent after the reliability followup, record the lane INCONCLUSIVE and respawn one smaller reviewer scoped to the same inputs. If that retry also ends without a verdict, close the still-running agent if safe, keep the lane INCONCLUSIVE, and emit the final result naming the incomplete lane. Do not spin in repeated wait/followup cycles, and do not use a queued followup as a cancellation.
@@ -254,7 +256,7 @@ A re-review after fixes is a fresh Phase 0 -> 3 pass scoped to the delta plus th
 
 QA matrix has no FAIL row AND the reviewer returned APPROVE → **REVIEW PASSED**
 Any QA row FAIL OR the reviewer returned REJECT → **REVIEW FAILED - criteria not met**
-Reviewer INCONCLUSIVE and nothing failed → **REVIEW INCONCLUSIVE - not approved**
+Manual QA lane INCONCLUSIVE OR reviewer INCONCLUSIVE, and nothing failed → **REVIEW INCONCLUSIVE - not approved**
 
 </verdict_logic>
 
@@ -267,7 +269,7 @@ Compile the final report in this format:
 
 | Lane | Verdict | Confidence |
 |------|---------|------------|
-| Manual QA (N rows, M artifacts) | PASS/FAIL | - |
+| Manual QA (N rows, M artifacts) | PASS/FAIL/INCONCLUSIVE | - |
 | Gate review | APPROVE/REJECT/INCONCLUSIVE | HIGH/MED/LOW |
 
 ## Blocking Issues
