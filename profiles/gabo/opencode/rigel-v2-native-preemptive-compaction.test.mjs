@@ -29,10 +29,32 @@ function assistant(messageID, tokens, extra = {}) {
 
 describe("preemptive compaction", () => {
   describe("#given a token footprint and a context limit", () => {
-    test("#then it matches the V1 input plus cache.read math", () => {
+    test("#then it counts input plus cache.read plus cache.write", () => {
       expect(contextUsage(usage({ input: 100, output: 50, reasoning: 20, cache: { read: 300, write: 7 } }))).toEqual({
         input: 100,
         cacheRead: 300,
+        cacheWrite: 7,
+        total: 407,
+      })
+    })
+
+    test("#then a cold-cache turn counts cache.write and crosses the threshold", () => {
+      const cold = usage({ input: 33, cache: { read: 79_711, write: 800_000 } })
+      expect(contextUsage(cold)).toEqual({
+        input: 33,
+        cacheRead: 79_711,
+        cacheWrite: 800_000,
+        total: 879_744,
+      })
+      expect(usageRatio(cold, 1_000_000)).toBeCloseTo(0.879744, 6)
+      expect(usageRatio(cold, 1_000_000)).toBeGreaterThanOrEqual(0.78)
+    })
+
+    test("#then a footprint without cache.write still sums input plus cache.read", () => {
+      expect(contextUsage(usage({ input: 100, cache: { read: 300 } }))).toEqual({
+        input: 100,
+        cacheRead: 300,
+        cacheWrite: 0,
         total: 400,
       })
     })

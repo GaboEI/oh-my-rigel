@@ -6,7 +6,7 @@
  * and `preemptive-compaction-no-text-tail.ts`. The V1 hook is gated by
  * `experimental.preemptive_compaction` and is off by default. It watches the
  * token usage of the last assistant message, compares
- * `(input + cache.read) / actualContextLimit` against a threshold, and asks the
+ * `(input + cache.read + cache.write) / actualContextLimit` against a threshold, and asks the
  * host to summarize (compact) the session before the context window overflows.
  *
  * V2 carries the same effect through the documented surfaces:
@@ -104,13 +104,17 @@ function tokenNumber(value) {
 }
 
 /**
- * Reduce a V1/V2 `TokenInfo` to the trigger's input footprint: V1 computes
- * `tokens.input + tokens.cache.read`, ignoring output and cache writes.
+ * Reduce a V1/V2 `TokenInfo` to the trigger's input footprint. V2 counts all
+ * three components the provider reports: `input + cache.read + cache.write`
+ * (a cold-cache turn reports most of its prompt as `cache.write`, which
+ * occupies the window like any input). Output stays ignored, as in the V1
+ * parent.
  */
 export function contextUsage(tokens) {
   const input = tokenNumber(tokens?.input)
   const cacheRead = tokenNumber(tokens?.cache?.read)
-  return { input, cacheRead, total: input + cacheRead }
+  const cacheWrite = tokenNumber(tokens?.cache?.write)
+  return { input, cacheRead, cacheWrite, total: input + cacheRead + cacheWrite }
 }
 
 /** V1 usage ratio: total input footprint over the actual context limit. */
