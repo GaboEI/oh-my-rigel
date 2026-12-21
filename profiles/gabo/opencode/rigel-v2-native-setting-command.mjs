@@ -130,9 +130,9 @@ export function renderSettingCommandPrompt({ userText = "", profileName, layers 
 }
 
 /** The profile and layer state the prompt renders. A resolution failure is reported, not thrown. */
-export function resolveSettingCommandState({ env, home, directory, accountHome, manifest, fileSystem }) {
+export function resolveSettingCommandState({ env, home, directory, accountHome, manifest, profileContext, fileSystem }) {
   try {
-    const paths = resolveSettingPaths({ env, home, directory, accountHome, manifest, fileSystem })
+    const paths = resolveSettingPaths({ env, home, directory, accountHome, manifest, profileContext, fileSystem })
     const layers = paths.layers.map((layer) => {
       const read = readJsoncFile({ fileSystem, filePath: layer.path })
       return { path: layer.path, scope: layer.scope, exists: read.exists === true, ok: read.ok !== false }
@@ -147,7 +147,7 @@ export function resolveSettingCommandState({ env, home, directory, accountHome, 
  * Build the `/rigel_setting` command definition. `execute` only reads state and
  * injects the instruction: it performs no write and no lifecycle action.
  */
-export function createSettingCommand({ context, env, home, directory, accountHome, manifest, fileSystem, catalog } = {}) {
+export function createSettingCommand({ context, env, home, directory, accountHome, manifest, profileContext, fileSystem, catalog } = {}) {
   const fsm = fileSystem ?? fs
   return {
     name: SETTING_COMMAND_NAME,
@@ -157,7 +157,7 @@ export function createSettingCommand({ context, env, home, directory, accountHom
       if (typeof context?.session?.prompt !== "function") return
       const base = prompt !== null && typeof prompt === "object" ? prompt : {}
       const userText = typeof prompt === "string" ? prompt : typeof prompt?.text === "string" ? prompt.text : ""
-      const state = resolveSettingCommandState({ env, home, directory, accountHome, manifest, fileSystem: fsm })
+      const state = resolveSettingCommandState({ env, home, directory, accountHome, manifest, profileContext, fileSystem: fsm })
       const text = renderSettingCommandPrompt({ userText, catalog, ...state })
       await context.session.prompt({ ...base, sessionID, text, delivery })
     },

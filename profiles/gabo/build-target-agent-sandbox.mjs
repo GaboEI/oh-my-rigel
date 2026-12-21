@@ -90,9 +90,18 @@ function resolveContainedPath(candidate, fileSystem) {
  * The block is only trusted when the layer that declares it IS the staged
  * layer, compared through `resolveContainedPath` on both sides so a symlinked
  * sandbox root cannot masquerade as a different tree.
+ *
+ * `profileContext` is the generator's single startup snapshot, forwarded to
+ * the live reader. It stays optional for direct callers; production always
+ * passes it instead of resolving a second context here.
  */
-export function resolveManifestOpenclaw({ directory, env, pluginView, stagedConfigPath, fileSystem = fs }) {
-  const source = readLiveOpenclawSource({ directory, env, fileSystem })
+export function resolveManifestOpenclaw({ directory, env, pluginView, stagedConfigPath, profileContext, fileSystem = fs }) {
+  const source = readLiveOpenclawSource({
+    directory,
+    env,
+    fileSystem,
+    profileContext,
+  })
   if (
     source.state === "declared"
     && resolveContainedPath(source.path, fileSystem) !== resolveContainedPath(stagedConfigPath, fileSystem)

@@ -56,7 +56,9 @@ The active profile name comes from (`resolveOmoProfileName`), highest priority f
 3. An `OPENCODE_CONFIG_DIR` whose lexical tail is `profiles/<name>`
 4. None (no profile layer applied)
 
-No default profiles ship. A profile exists only when you write one under `profiles.<name>` or the migration derives one from a legacy OpenCode profile directory.
+No default profiles ship. Profiles are inert until activated: a profile exists only when you write one under `profiles.<name>` or the migration derives one from a legacy OpenCode profile directory. `resolveOmoProfileName` does not read any manifest.
+
+In a profiled installation of the native Rigel V2 runtime, the startup context adds `manifest.metadata.profile` as a fallback after the env/config-dir sources; the manifest supplies only the profile name, never model values. For that runtime the effective order is env > config-dir > manifest > none, and an explicit env selector still wins over a different manifest profile. Its manifest-backed activation fails closed: a manifest `metadata.profile` that is not a non-empty string, a profiled installation whose live reader receives no startup profile context, or a promised profile absent from the live config chain applies no profile keys and emits a diagnostic. This fallback belongs only to the native Rigel V2 runtime; it does not apply to Senpi, Codex, or the shared loader.
 
 ### Example
 
@@ -425,7 +427,7 @@ A record of profile name to a partial view (`schema/config.ts` `OmoConfigProfile
 }
 ```
 
-Profiles are inert until activated (see [Profile activation](#profile-activation)). When active, the profile's base keys fold over the shared base, and the profile's harness block folds over the top-level harness block. A config profile is a different thing from a model profile: see [Model profiles](#model-profiles-native-harness).
+Profiles are inert until activated (see [Profile activation](#profile-activation)). When active, the profile's base keys fold over the shared base, and the profile's harness block folds over the top-level harness block. In a profiled installation of the native Rigel V2 runtime, the manifest bakes only the profile's name (`metadata.profile`) and never its values, which still come from the live `omo.jsonc` chain. That runtime fails closed when the manifest `metadata.profile` is not a non-empty string, when a profiled installation's live reader lacks the startup profile context, or when the promised profile is absent from the live chain: no profile keys are applied and a diagnostic is emitted. The shared loader and the other harnesses do not read the manifest. A config profile is a different thing from a model profile: see [Model profiles](#model-profiles-native-harness).
 
 ### Model references and model strings
 

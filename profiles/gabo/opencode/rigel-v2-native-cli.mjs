@@ -24,8 +24,10 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
+import manifest from "./rigel-v2-native-agent-manifest.mjs"
 import { buildRoster } from "./rigel-v2-panel-model.mjs"
 import { parseJsoncText, readLiveAgentOverridesSource } from "./rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { createLegacyNoticeCliSurface } from "./rigel-v2-native-cli-legacy-notice.mjs"
 import { createTaskToastCliSurface } from "./rigel-v2-native-cli-task-toast.mjs"
 import { createBtwCliSurface } from "./rigel-v2-native-cli-btw.mjs"
@@ -81,12 +83,13 @@ function readPrincipalColors(context) {
 /**
  * Decision 12: read the live user roster once during setup, not during render.
  * Decision 13: Judge is filled from OpenCode's default model because it is not
- * an `omo.jsonc` agent entry. The install manifest is intentionally not read.
+ * an `omo.jsonc` agent entry. The install manifest is consulted only for the
+ * profile name via the startup profile context, never for models.
  */
-function readPanelRoster(context, override) {
+function readPanelRoster(context, override, profileContext) {
   if (override) return override
   try {
-    const source = readLiveAgentOverridesSource({ home: homedir() })
+    const source = readLiveAgentOverridesSource({ home: homedir(), manifest, profileContext })
     return buildRoster({
       agents: source.state === "loaded" ? source.overrides : undefined,
       categories: source.state === "loaded" ? source.categories : undefined,
@@ -108,10 +111,11 @@ function describeError(error) {
  * read by each surface from `context.options`.
  */
 export function createCompanionCliPlugin(overrides = {}) {
+  const profileContext = resolveProfileContext({ env: process.env, manifest })
   return {
     id: CLI_PLUGIN_ID,
     setup(context) {
-      const roster = readPanelRoster(context, overrides.panel?.roster)
+      const roster = readPanelRoster(context, overrides.panel?.roster, profileContext)
       const surfaces = [
         createLegacyNoticeCliSurface(overrides.legacyPluginNotice ?? {}),
         createTaskToastCliSurface(overrides.taskToast ?? {}),

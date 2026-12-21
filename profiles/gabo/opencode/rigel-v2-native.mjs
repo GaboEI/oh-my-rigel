@@ -47,6 +47,7 @@ import { createNativePrometheusMdOnly } from "./rigel-v2-native-prometheus-md-on
 import manifest from "./rigel-v2-native-agent-manifest.mjs"
 import { checkNativeHostVersion, readLiveAgentOverridesSource, readNativeBundledVersion, readNativeMaxTools, readNativeMcpBuiltinsPolicy, readNativeRepoRoot, readNativeTruncateAllToolOutputs, resolveNativeDefaultUltrawork, resolveNativeDisabledLists, resolveNativeGates, resolveNativeMcpEnvAllowlist, resolveNativeOpenclaw, resolveNativePreemptiveThreshold } from "./rigel-v2-native-config.mjs"
 import { installGoalStatePath } from "./rigel-v2-native-goal-state.mjs"
+import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { bakedTaskSystemGate, registerNativeAgents } from "./rigel-v2-native-agents.mjs"
 import { applyLiveTaskSystemGlobalTools, createDisabledToolSet, createNativeToolPermissionGate, translateGlobalTools } from "./rigel-v2-native-permissions.mjs"
 import { createRuntimeHostSkillSource, registerNativeSkills, selectSkillsForChild, formatSkillInjection } from "./rigel-v2-native-skills.mjs"
@@ -671,6 +672,11 @@ export default {
     // value throws so the host fails the plugin load instead of writing V1 state.
     // A source/test load (not a deployment) leaves the environment untouched.
     installGoalStatePath()
+    // Active profile context (single resolution): built ONCE at startup from the
+    // same env and materialized manifest every live config reader receives, so
+    // profile-selected keys are applied uniformly and an explicit env selector
+    // keeps its precedence over the manifest's baked profile.
+    const profileContext = resolveProfileContext({ env: process.env, manifest })
     // Live denylist authority (phase 4): every `disabled_*` list the runtime
     // enforces is resolved ONCE here, from the same user+project chain the
     // install-time bake used, so editing `~/.omo/omo.jsonc` takes effect on the
@@ -681,6 +687,7 @@ export default {
       manifest,
       directory: location.directory,
       env: process.env,
+      profileContext,
     })
     // MCP env allowlist authority (phase 5): the tier-2 `.mcp.json` expansion
     // grant is user-layer only and FAIL-CLOSED, so an unreadable or refused user
@@ -690,6 +697,7 @@ export default {
       manifest,
       directory: location.directory,
       env: process.env,
+      profileContext,
     })
     for (const diagnostic of [...disabledListResolution.diagnostics, ...mcpEnvAllowlistResolution.diagnostics]) {
       console.error(`[oh-my-rigel] ${diagnostic}`)
@@ -711,7 +719,7 @@ export default {
     // fail-safe (`error`).
     let liveOverridesSource
     try {
-      liveOverridesSource = readLiveAgentOverridesSource({ home: process.env.HOME, env: process.env })
+      liveOverridesSource = readLiveAgentOverridesSource({ home: process.env.HOME, env: process.env, profileContext })
     } catch (error) {
       console.error(`[oh-my-rigel] Native V2 live agent override read failed; ignoring pins (fail-safe, no manifest revival): ${error instanceof Error ? error.message : String(error)}`)
       liveOverridesSource = { state: "error" }
@@ -752,7 +760,7 @@ export default {
     // The ALREADY RESOLVED denylist travels with it: `interactive_bash` bakes only
     // whether the install-time `disabled_tools` forbade it, so the live list is the
     // only thing that can release that baked `false` without a reinstall.
-    const gateResolution = resolveNativeGates({ manifest, directory: location.directory, env: process.env, disabledTools: disabledLists.tools })
+    const gateResolution = resolveNativeGates({ manifest, directory: location.directory, env: process.env, disabledTools: disabledLists.tools, profileContext })
     for (const diagnostic of gateResolution.diagnostics) console.error(`[oh-my-rigel] ${diagnostic}`)
     const nativeGates = gateResolution.gates
     // Live `default_mode.ultrawork`: OmO's "start the session in Ultrawork"
@@ -765,7 +773,9 @@ export default {
     // manifest that armed the mode (the QA harnesses do) keeps working.
     const liveDefaultMode = resolveNativeDefaultUltrawork({
       directory: location.directory,
+      manifest,
       env: process.env,
+      profileContext,
     })
     for (const diagnostic of liveDefaultMode.diagnostics) {
       console.error(`[oh-my-rigel] ${diagnostic}`)
@@ -1301,7 +1311,7 @@ export default {
     // request can leave the process. `ready` is awaited so a configured
     // listener is running before the first event, and a start failure degrades to
     // disabled instead of failing setup.
-    const openclawResolution = resolveNativeOpenclaw({ manifest, directory: location.directory, env: process.env })
+    const openclawResolution = resolveNativeOpenclaw({ manifest, directory: location.directory, env: process.env, profileContext })
     for (const diagnostic of openclawResolution.diagnostics) console.error(`[oh-my-rigel] ${diagnostic}`)
     const openclaw = createNativeOpenclaw({
       context,
@@ -1484,7 +1494,7 @@ export default {
       teamModeEnabled: nativeGates.team_mode === true,
       logger: tmuxVizLog,
       resolveGate: ({ manifest: gateManifest, directory, env: gateEnv }) =>
-        resolveNativeTmuxVisualization({ manifest: gateManifest, directory, env: gateEnv }),
+        resolveNativeTmuxVisualization({ manifest: gateManifest, directory, env: gateEnv, profileContext }),
       discoverPane: async (directory) => {
         if (!tmuxVizDiscoveryRunner) {
           // No tmux binary: the inherited pane is the only signal available.
@@ -1817,7 +1827,7 @@ export default {
     // 0.78 default instead of a stale manifest value. Resolved only when the gate
     // is on, so a gate-off runtime does no extra config IO.
     const preemptiveThreshold = nativeGates.preemptive_compaction === true
-      ? resolveNativePreemptiveThreshold({ manifest, directory: location.directory, env: process.env })
+      ? resolveNativePreemptiveThreshold({ manifest, directory: location.directory, env: process.env, profileContext })
       : undefined
     for (const diagnostic of preemptiveThreshold?.diagnostics ?? []) console.error(`[oh-my-rigel] ${diagnostic}`)
     const preemptiveCompaction = nativeGates.preemptive_compaction === true
@@ -2351,6 +2361,7 @@ export default {
           // source of the active profile, so a runtime launched without
           // `OMO_PROFILE` still targets the profile baked at install time.
           manifest,
+          profileContext,
           resolveAgent: sessionAgentResolver,
         }),
       })
@@ -2848,6 +2859,7 @@ export default {
         home: process.env.HOME,
         directory: location.directory,
         manifest,
+        profileContext,
         disabledCommands: disabledLists.commands,
       })
     }

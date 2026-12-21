@@ -63,8 +63,8 @@ const SETTING_TOOL_INPUT = Object.freeze({
  * is injected (`env`, `home`, `directory`, `fileSystem`), so a test can drive the
  * real decision path inside a disposable sandbox.
  */
-export function createSettingTool({ env, home, directory, accountHome, manifest, fileSystem, now, resolveAgent } = {}) {
-  const options = { env, home, directory, accountHome, manifest, fileSystem: fileSystem ?? fs, now, resolveAgent }
+export function createSettingTool({ env, home, directory, accountHome, manifest, profileContext, fileSystem, now, resolveAgent } = {}) {
+  const options = { env, home, directory, accountHome, manifest, profileContext, fileSystem: fileSystem ?? fs, now, resolveAgent }
   return {
     name: SETTING_TOOL_NAME,
     options: { codemode: false },

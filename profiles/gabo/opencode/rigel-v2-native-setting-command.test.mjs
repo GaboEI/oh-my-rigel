@@ -11,6 +11,8 @@ import {
 } from "./rigel-v2-native-setting-command.mjs"
 import { SETTING_CATALOG } from "./rigel-v2-native-setting-catalog.mjs"
 import { mutableRefusal } from "./rigel-v2-native-setting-descriptor.mjs"
+import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
+import { createSettingTool } from "./rigel-v2-native-setting-tool.mjs"
 import { OMO_INTERNAL_INITIATOR_MARKER } from "./rigel-v2-keyword-core.mjs"
 
 const temporary = []
@@ -135,6 +137,26 @@ describe("#given the rigel_setting guided turn", () => {
     expect(state).toMatchObject({ resolved: false, profileName: undefined, layers: [] })
     expect(trap.delivered.length).toBe(1)
     expect(text.startsWith(OMO_INTERNAL_INITIATOR_MARKER)).toBe(true)
+  })
+
+  test("#when the manifest profile activates and env changes after construction #then command and tool keep the same startup snapshot", async () => {
+    const space = sandbox()
+    const env = {}
+    const manifest = { metadata: { profile: "gabo" } }
+    const profileContext = resolveProfileContext({ env, manifest })
+    const trap = trapContext()
+    const options = { env, home: space.home, directory: space.directory, manifest, profileContext }
+    const command = createSettingCommand({ context: trap.context, ...options })
+    const tool = createSettingTool(options)
+
+    await command.execute({ sessionID: "ses_1", prompt: { text: "" }, delivery: "queue" })
+    expect(trap.delivered.at(-1)).toContain("Active profile: `gabo`")
+
+    env.OMO_PROFILE = "mutated"
+    await command.execute({ sessionID: "ses_1", prompt: { text: "" }, delivery: "queue" })
+    expect(trap.delivered.at(-1)).toContain("Active profile: `gabo`")
+    const toolPayload = JSON.parse((await tool.execute({ action: "get", key: "[opencode].monitor.enabled" })).content)
+    expect(toolPayload.profileName).toBe("gabo")
   })
 })
 

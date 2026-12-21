@@ -61,7 +61,7 @@ Defaults apply once at the end. The option keys documented in this reference are
 
 #### Profiles
 
-No default profiles ship: a profile exists only when you write one under `profiles.<name>` or the migration derives one from a legacy profile directory. Activation, highest priority first:
+No default profiles ship: a profile exists only when you write one under `profiles.<name>` or the migration derives one from a legacy profile directory. Profiles are inert until activated. Activation, highest priority first:
 
 1. `OMO_PROFILE`
 2. `OCX_PROFILE` (set by `ocx oc -p <name>`)
@@ -69,6 +69,8 @@ No default profiles ship: a profile exists only when you write one under `profil
 4. None
 
 Activating a profile that does not exist produces a diagnostic and falls back to the base configuration.
+
+**Native Rigel V2 runtime only.** In a profiled installation of the native Rigel V2 runtime, the startup context adds `manifest.metadata.profile` as a fallback after the env/config-dir sources; the manifest supplies only the profile name, never model values. The manifest fallback combines with the three sources above as env > config-dir > manifest > none, and an explicit env selector wins over a different manifest profile. Manifest-backed activation fails closed: a manifest `metadata.profile` that is not a non-empty string, a profiled installation whose live reader receives no startup profile context, or a promised profile absent from the live config chain applies no profile keys and emits a diagnostic. This does not apply to Senpi, Codex, or the shared loader.
 
 #### Model Catalog
 

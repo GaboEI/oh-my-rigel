@@ -17,6 +17,7 @@ import {
   resolveSettingPaths,
   settingPlacement,
 } from "./rigel-v2-native-setting-targets.mjs"
+import { resolveProfileName } from "./rigel-v2-native-profile.mjs"
 
 const temporary = []
 afterEach(() => { while (temporary.length > 0) fs.rmSync(temporary.pop(), { recursive: true, force: true }) })
@@ -186,6 +187,40 @@ describe("setting profile and layer resolution", () => {
   test("#given only the manifest #when resolving #then metadata.profile is the fallback", () => {
     expect(resolveActiveProfile({ env: {}, manifest: { metadata: { profile: "hephaestus" } } })).toBe("hephaestus")
     expect(resolveActiveProfile({ env: {} })).toBeUndefined()
+  })
+
+  test("#given each profile source #when both resolvers run #then resolveActiveProfile matches resolveProfileName", () => {
+    const manifest = { metadata: { profile: "from-manifest" } }
+    const cases = [
+      { env: { OMO_PROFILE: "from-omo", OCX_PROFILE: "from-ocx", OPENCODE_CONFIG_DIR: "/opt/profiles/atlas" }, manifest, expected: "from-omo" },
+      { env: { OCX_PROFILE: "from-ocx", OPENCODE_CONFIG_DIR: "/opt/profiles/atlas" }, manifest, expected: "from-ocx" },
+      { env: { OPENCODE_CONFIG_DIR: "/opt/profiles/atlas" }, manifest, expected: "atlas" },
+      { env: {}, manifest, expected: "from-manifest" },
+      { env: {}, manifest: undefined, expected: undefined },
+    ]
+    for (const { env, manifest: selectedManifest, expected } of cases) {
+      expect(resolveActiveProfile({ env, manifest: selectedManifest })).toBe(expected)
+      expect(resolveProfileName(env, selectedManifest)).toBe(expected)
+    }
+  })
+
+  test("#given an injected profileContext #when resolving #then the context wins over env and manifest", () => {
+    const injected = Object.freeze({ profileName: "injected", manifestProfile: "from-manifest", selector: "manifest" })
+    expect(resolveActiveProfile({
+      env: { OMO_PROFILE: "from-env" },
+      manifest: { metadata: { profile: "from-manifest" } },
+      profileContext: injected,
+    })).toBe("injected")
+    const space = sandbox()
+    const paths = resolveSettingPaths({
+      env: { OMO_PROFILE: "from-env" },
+      home: space.home,
+      directory: space.directory,
+      manifest: { metadata: { profile: "from-manifest" } },
+      profileContext: injected,
+      fileSystem: fs,
+    })
+    expect(paths.profileName).toBe("injected")
   })
 
   test("#given nested project configs #when resolving #then the project layers are returned farthest first", () => {

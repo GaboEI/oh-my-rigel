@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { join, resolve as resolvePath } from "node:path"
 
 import * as config from "./rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { buildConditionalToolDefinitions } from "./rigel-v2-native-conditional-tools.mjs"
 import { TEAM_TOOL_NAMES } from "./tools/team.tools.mjs"
 import { TASK_TOOL_NAMES } from "./tools/task.tools.mjs"
@@ -46,8 +47,8 @@ function manifestWith(gates, profile) {
   return { metadata: { ...(profile === undefined ? {} : { profile }), global: { gates } } }
 }
 
-function resolve(manifest, fileSystem) {
-  return config.resolveNativeGates({ manifest, directory: PROJECT, env: ENV, fileSystem })
+function resolve(manifest, fileSystem, options = {}) {
+  return config.resolveNativeGates({ manifest, directory: PROJECT, env: ENV, fileSystem, ...options })
 }
 
 function projectDeclaring(block, path = PROJECT_CONFIG) {
@@ -111,8 +112,11 @@ describe("#given a LIVE gate declared by the live config chain", () => {
         profiles: { gabo: { "[opencode]": { team_mode: { enabled: true } } } },
       }),
     })
-    // when
-    const resolution = resolve(manifest, fileSystem)
+    // when: the manifest is profiled, so the reader requires the startup
+    // profile context (a profiled manifest without it fails closed).
+    const resolution = resolve(manifest, fileSystem, {
+      profileContext: resolveProfileContext({ env: ENV, manifest }),
+    })
     // then
     expect(resolution.gates.team_mode).toBe(true)
   })

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import legacyModule from "../../dist/index.js"
 import { sortAgentsByCanonicalOrder } from "./opencode/rigel-v2-native-agent-order.mjs"
 import { buildMcpPolicyEntry, deriveNativeGates, deriveNativeMinOpenCodeVersion, resolveNativePluginConfig } from "./opencode/rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "./opencode/rigel-v2-native-profile.mjs"
 import { stripLegacyGoalToolPermission } from "./opencode/rigel-v2-native-goal-quarantine.mjs"
 import { rewriteLegacyDelegationToolExamples } from "./build/rigel-v2-native-prompt-tools.mjs"
 import { agentChain } from "./opencode/rigel-v2-native-model-chains.mjs"
@@ -117,9 +118,12 @@ try {
   // an agent from the manifest instead of failing generation. The V1 bake already
   // omits a disabled agent from `config.agent`; without this the strict selection
   // loop below would throw `OmO did not generate the required agent`.
+  const pluginEnv = profileRoot ? { ...process.env, HOME: profileRoot } : process.env
+  const profileContext = resolveProfileContext({ env: pluginEnv })
   const pluginView = resolveNativePluginConfig({
     directory,
-    ...(profileRoot ? { env: { ...process.env, HOME: profileRoot } } : {}),
+    env: pluginEnv,
+    profileContext,
   })
   for (const diagnostic of pluginView.diagnostics) {
     console.error(`Rigel native agent manifest: ${diagnostic}`)

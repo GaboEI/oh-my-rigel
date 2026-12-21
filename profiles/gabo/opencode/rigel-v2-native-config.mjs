@@ -33,6 +33,9 @@ import { dirname, join, resolve } from "node:path"
 import { quarantineNativeGates } from "./rigel-v2-native-goal-quarantine.mjs"
 import { projectOpenclawEndpointIdentities } from "./rigel-v2-native-openclaw-identity.mjs"
 import { normalizeOpenclawConfig } from "./rigel-v2-native-openclaw-core.mjs"
+import { resolveManifestProfileName, resolveProfileContext, resolveProfileName } from "./rigel-v2-native-profile.mjs"
+
+export { resolveManifestProfileName, resolveProfileName }
 
 /** Monitor gate defaults, from config/schema/monitor.ts. */
 export const NATIVE_MONITOR_DEFAULTS = Object.freeze({
@@ -509,22 +512,6 @@ function resolveLayerPaths({ cwd, env, fileSystem }) {
     { path: userPath, scope: "user" },
     ...projectPaths.map((path) => ({ path, scope: "project" })),
   ]
-}
-
-function resolveManifestProfileName(manifest) {
-  const value = manifest?.metadata?.profile
-  return typeof value === "string" && value.length > 0 ? value : undefined
-}
-
-function resolveProfileName(env, manifest) {
-  const value = env?.OMO_PROFILE || env?.OCX_PROFILE
-  if (typeof value === "string" && value.length > 0) return value
-  const opencodeConfigDir = env?.OPENCODE_CONFIG_DIR
-  const match = typeof opencodeConfigDir === "string"
-    ? /(?:^|[\\/])profiles[\\/]([^\\/]+)[\\/]*$/.exec(opencodeConfigDir)
-    : null
-  if (match?.[1] && match[1].length > 0) return match[1]
-  return resolveManifestProfileName(manifest)
 }
 
 function withoutControlKeys(config) {
@@ -1120,6 +1107,172 @@ function resolveLiveReadOptions(options = {}) {
   }
 }
 
+function isNonEmptyProfileName(value) {
+  return typeof value === "string" && value.length > 0
+}
+
+/**
+ * Resolve the profile selection once for the live config reader.
+ *
+ * The manifest only contributes a NAME; a malformed manifest invalidates the
+ * manifest FALLBACK level without suppressing an explicit env/config-dir
+ * selector. `bakedFallbackAllowed` is false whenever the installed manifest's
+ * baked values cannot be trusted for this read: invalid manifest profile,
+ * profiled manifest without context, promised profile absent from the live
+ * chain, an explicit selector that differs from the baked manifest profile, or
+ * a disagreement between the manifest and the startup context promise.
+ */
+function resolveLiveProfileState({ env, manifest, profileContext }) {
+  const diagnostics = []
+  const manifestPresent = manifest !== undefined
+  const optionManifestProfile = resolveManifestProfileName(manifest)
+  const optionManifestInvalid = manifestPresent && manifest?.metadata?.profile !== undefined && optionManifestProfile === undefined
+  const contextManifestProfile = isNonEmptyProfileName(profileContext?.manifestProfile) ? profileContext.manifestProfile : undefined
+  const contextManifestInvalid = profileContext?.manifestProfileInvalid === true
+  const manifestConflict = optionManifestProfile !== undefined && contextManifestProfile !== undefined && optionManifestProfile !== contextManifestProfile
+  const manifestInvalid = optionManifestInvalid || contextManifestInvalid
+  const manifestInvalidVsContext = contextManifestProfile !== undefined && (manifestInvalid || (manifestPresent && optionManifestProfile === undefined))
+  const manifestProfile = contextManifestProfile ?? optionManifestProfile
+  const hasContext = profileContext !== undefined
+  const envSelection = resolveProfileContext({ env })
+  const explicitEnv = envSelection.selector === "env" || envSelection.selector === "config-dir" ? envSelection : undefined
+  const contextProfileName = isNonEmptyProfileName(profileContext?.profileName) ? profileContext.profileName : undefined
+  const contextSelector = profileContext?.selector
+
+  let selector
+  if (hasContext) {
+    if (contextSelector === "env" || contextSelector === "config-dir" || contextSelector === "manifest" || contextSelector === "none") selector = contextSelector
+    else if (contextProfileName === undefined) selector = "none"
+    else if (contextProfileName === manifestProfile) selector = "manifest"
+    else selector = "env"
+  } else if (explicitEnv !== undefined) selector = explicitEnv.selector
+  else if (optionManifestProfile !== undefined) selector = "manifest"
+  else selector = "none"
+
+  let profileName
+  let failure = null
+  let bakedFallbackAllowed = true
+  const explicitSelector = selector === "env" || selector === "config-dir"
+
+  if (explicitSelector) {
+    profileName = hasContext ? contextProfileName ?? explicitEnv?.profileName : explicitEnv?.profileName
+    if (profileName === undefined) {
+      failure = "missing-explicit-profile"
+      bakedFallbackAllowed = false
+    }
+  } else if (selector === "manifest") {
+    if (hasContext) {
+      if (manifestProfile !== undefined && !manifestConflict && (contextProfileName === undefined || contextProfileName === manifestProfile)) {
+        profileName = manifestProfile
+      } else if (manifestProfile !== undefined && (manifestConflict || contextProfileName !== undefined)) {
+        profileName = undefined
+        failure = "manifest-profile-mismatch"
+        bakedFallbackAllowed = false
+      } else {
+        profileName = undefined
+        failure = manifestInvalid ? "invalid-manifest-profile" : "manifest-profile-missing"
+        bakedFallbackAllowed = false
+      }
+    } else if (optionManifestProfile !== undefined && !optionManifestInvalid) {
+      profileName = undefined
+      failure = "missing-profile-context"
+      bakedFallbackAllowed = false
+    } else {
+      profileName = undefined
+      failure = optionManifestInvalid ? "invalid-manifest-profile" : "manifest-profile-missing"
+      bakedFallbackAllowed = false
+    }
+  } else {
+    profileName = undefined
+    if (hasContext && manifestProfile !== undefined && !manifestInvalid) {
+      failure = "manifest-profile-not-selected"
+      bakedFallbackAllowed = false
+    }
+  }
+
+  if (!hasContext && optionManifestProfile !== undefined) {
+    profileName = undefined
+    failure = "missing-profile-context"
+    bakedFallbackAllowed = false
+  }
+
+  if (manifestConflict) {
+    bakedFallbackAllowed = false
+    if (!explicitSelector) profileName = undefined
+    if (failure === null || failure === "invalid-manifest-profile") failure = "manifest-profile-mismatch"
+  }
+  if (manifestInvalid) {
+    bakedFallbackAllowed = false
+    if (!explicitSelector) profileName = undefined
+    if (failure === null) failure = "invalid-manifest-profile"
+  }
+  if (manifestInvalidVsContext) {
+    bakedFallbackAllowed = false
+    if (!explicitSelector) profileName = undefined
+    if (!explicitSelector || failure === null || failure === "invalid-manifest-profile") failure = "manifest-invalid-vs-context"
+  }
+
+  const selectorMismatch = explicitSelector && manifestProfile !== undefined && profileName !== undefined && profileName !== manifestProfile && !manifestConflict
+  if (selectorMismatch) {
+    bakedFallbackAllowed = false
+    if (failure === null) failure = "selector-manifest-mismatch"
+  }
+
+  if (manifestConflict) {
+    diagnostics.push("Native V2 profile: the installed manifest profile and profileContext.manifestProfile disagree; manifest fallback is disabled")
+  }
+  if (manifestInvalidVsContext) {
+    if (explicitSelector && profileName !== undefined) {
+      diagnostics.push("Native V2 profile: the installed manifest profile is invalid or absent while profileContext.manifestProfile promises a profile; using the explicit selector and disabling manifest fallback")
+    } else {
+      diagnostics.push("Native V2 profile: the installed manifest profile is invalid or absent while profileContext.manifestProfile promises a profile; profile keys are not applied and manifest fallback is disabled")
+    }
+  } else if (manifestInvalid) {
+    if (explicitSelector && profileName !== undefined) {
+      diagnostics.push("Native V2 profile: the installed manifest declares metadata.profile with an invalid value; using the explicit selector and disabling manifest fallback")
+    } else {
+      diagnostics.push("Native V2 profile: the installed manifest declares metadata.profile with an invalid value; profile keys are not applied and manifest fallback is disabled")
+    }
+  }
+  if (!hasContext && optionManifestProfile !== undefined) {
+    diagnostics.push("Native V2 profile: the installed manifest selects a profile but this live config reader received no profileContext; profile keys are not applied")
+  }
+  if (selectorMismatch) {
+    diagnostics.push(`Native V2 profile: the explicit selector profile "${profileName}" differs from the installed manifest profile "${manifestProfile}"; applying the explicit selector and disabling manifest fallback`)
+  }
+  if (failure === "manifest-profile-mismatch" && !manifestConflict) {
+    diagnostics.push("Native V2 profile: profileContext.profileName disagrees with the manifest profile; profile keys are not applied and manifest fallback is disabled")
+  }
+  if (failure === "manifest-profile-missing" && !manifestInvalid) {
+    diagnostics.push("Native V2 profile: the manifest selector has no valid manifest profile; profile keys are not applied and manifest fallback is disabled")
+  }
+  if (failure === "manifest-profile-not-selected") {
+    diagnostics.push("Native V2 profile: the manifest selects a profile but the received profileContext did not select it; profile keys are not applied and manifest fallback is disabled")
+  }
+  if (failure === "missing-explicit-profile") {
+    diagnostics.push("Native V2 profile: the explicit selector did not name a profile; profile keys are not applied and manifest fallback is disabled")
+  }
+
+  return { diagnostics, profileName, manifestProfile, selector, failure, bakedFallbackAllowed }
+}
+
+/** Carry the profile state on live-reader results only when it is non-neutral. */
+function profileResolutionField(profileResolution) {
+  if (profileResolution === undefined) return {}
+  if (profileResolution.failure === null && profileResolution.selector === "none" && profileResolution.manifestProfile === undefined) return {}
+  return { profileResolution }
+}
+
+function allowsBakedManifestFallback(result) {
+  return result?.profileResolution?.bakedFallbackAllowed !== false
+}
+
+function noteProfileFallbackDisabled(diagnostics, result, consequence = "manifest values are not used") {
+  const profileResolution = result?.profileResolution
+  if (profileResolution?.bakedFallbackAllowed !== false) return
+  diagnostics.push(`Native V2 profile: installed manifest fallback disabled (${profileResolution.failure ?? "unconfirmed"}); ${consequence}`)
+}
+
 /**
  * Load the live user+project layer chain ONCE.
  *
@@ -1132,9 +1285,10 @@ function resolveLiveReadOptions(options = {}) {
  * fail closed can tell "no layer declared the key" from "a layer could not be
  * read", while every existing caller keeps the historical behavior.
  */
-function collectLiveConfigLayers({ directory, env, fileSystem, manifest }) {
-  const diagnostics = []
-  const profileName = resolveProfileName(env, manifest)
+function collectLiveConfigLayers({ directory, env, fileSystem, manifest, profileContext }) {
+  const profileState = resolveLiveProfileState({ env, manifest, profileContext })
+  const { diagnostics } = profileState
+  let profileName = profileState.profileName
   const candidates = resolveLayerPaths({ cwd: directory, env, fileSystem })
   const sources = []
   const layers = []
@@ -1200,7 +1354,27 @@ function collectLiveConfigLayers({ directory, env, fileSystem, manifest }) {
     sources.push({ path: candidate.path, scope: candidate.scope, loaded: true })
   }
 
-  return { diagnostics, profileName, sources, layers, loadFailures, userMcpEnvAllowlist, mcpEnvAllowlistDeclarations, layerDeclarations, mcpDisabledScope }
+  if (profileState.manifestProfile !== undefined && profileName !== undefined && profileName === profileState.manifestProfile) {
+    const declared = layers.some((layer) => isPlainRecord(layer.config.profiles) && isPlainRecord(layer.config.profiles[profileName]))
+    if (!declared) {
+      // The manifest promises a profile the live config chain does not define:
+      // fail closed and apply no profile keys.
+      diagnostics.push(`Native V2 profile: the installed manifest selects profile "${profileState.manifestProfile}" which is absent from the live config chain; profile keys are not applied`)
+      profileName = undefined
+      if (profileState.failure === null) profileState.failure = "profile-absent"
+      profileState.bakedFallbackAllowed = false
+    }
+  }
+
+  const profileResolution = Object.freeze({
+    profileName,
+    manifestProfile: profileState.manifestProfile,
+    selector: profileState.selector,
+    failure: profileState.failure,
+    bakedFallbackAllowed: profileState.bakedFallbackAllowed,
+  })
+
+  return { diagnostics, profileName, profileResolution, sources, layers, loadFailures, userMcpEnvAllowlist, mcpEnvAllowlistDeclarations, layerDeclarations, mcpDisabledScope }
 }
 
 const PLUGIN_PLACEMENTS = Object.freeze([
@@ -1229,7 +1403,7 @@ const PLUGIN_PLACEMENTS = Object.freeze([
  * declaration finder below instead of restated in a second loop nesting.
  */
 function buildResolvedConfigView(collected, directory) {
-  const { diagnostics, profileName, sources, layers, loadFailures, userMcpEnvAllowlist, mcpEnvAllowlistDeclarations, layerDeclarations, mcpDisabledScope } = collected
+  const { diagnostics, profileName, profileResolution, sources, layers, loadFailures, userMcpEnvAllowlist, mcpEnvAllowlistDeclarations, layerDeclarations, mcpDisabledScope } = collected
 
   // Declaration records follow the fold below, so presence can never disagree
   // with the value the resolved view carries.
@@ -1349,6 +1523,7 @@ function buildResolvedConfigView(collected, directory) {
     // this to fail closed.
     loadFailures,
     diagnostics,
+    profileResolution,
     sources,
   }
   return deepFreeze(view)
@@ -1357,7 +1532,7 @@ function buildResolvedConfigView(collected, directory) {
 /**
  * Resolve the plugin-facing OmO configuration view for the native V2 runtime.
  *
- * @param {{ directory?: string, env?: Record<string, string|undefined>, fileSystem?: object, manifest?: object }} [options]
+ * @param {{ directory?: string, env?: Record<string, string|undefined>, fileSystem?: object, manifest?: object, profileContext?: { profileName?: string, manifestProfile?: string, selector?: string, manifestProfileInvalid?: boolean } }} [options]
  * @returns {{
  *   monitor: Record<string, unknown>,
  *   goal: { enabled: boolean, auto_start: boolean, default_max_iterations: number },
@@ -1370,12 +1545,19 @@ function buildResolvedConfigView(collected, directory) {
  *   diagnostics: string[],
  *   declarations: Record<string, { state: "declared" | "error" | "undeclared", sources?: { path: string, at: string }[] }>,
  *   loadFailures: { path: string, scope: string, reason: string }[],
+ *   profileResolution: { profileName: string | undefined, manifestProfile: string | undefined, selector: "env" | "config-dir" | "manifest" | "none", failure: string | null, bakedFallbackAllowed: boolean },
  *   sources: { path: string, scope: string, loaded: boolean }[],
  * }}
  */
 export function resolveNativePluginConfig(options = {}) {
   const { directory, env, fileSystem } = resolveLiveReadOptions(options)
-  const collected = collectLiveConfigLayers({ directory, env, fileSystem, manifest: options.manifest })
+  const collected = collectLiveConfigLayers({
+    directory,
+    env,
+    fileSystem,
+    manifest: options.manifest,
+    profileContext: options.profileContext,
+  })
   return buildResolvedConfigView(collected, directory)
 }
 
@@ -1497,6 +1679,9 @@ export function readAgentOverridesFromConfig(agents) {
  * `~/.omo/omo.jsonc` as a project layer that wins over the intended user config.
  * The live path detection and the view resolution share one effective env
  * (`HOME` forced to the same `home`) so they can never disagree on the file.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLiveAgentOverridesSource(options = {}) {
   const env = options.env ?? process.env
@@ -1582,15 +1767,19 @@ export function readNativeTmuxVisualization(manifest) {
  * - `undeclared`: no layer declared it. The caller keeps whatever the
  *   install-time manifest materialized, so no value is invented here.
  * - `error`: the chain could not be resolved at all; the caller fails closed.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLiveTmuxVisualizationSource(options = {}) {
   try {
     const view = resolveNativePluginConfig(options)
+    const profileField = profileResolutionField(view?.profileResolution)
     const teamMode = view?.team_mode
     if (!isPlainObject(teamMode) || !Object.prototype.hasOwnProperty.call(teamMode, "tmux_visualization")) {
-      return { state: "undeclared" }
+      return { state: "undeclared", ...profileField }
     }
-    return { state: "declared", value: teamMode.tmux_visualization === true }
+    return { state: "declared", value: teamMode.tmux_visualization === true, ...profileField }
   } catch (error) {
     return { state: "error", reason: readFailureReason(error) }
   }
@@ -1617,6 +1806,7 @@ export function resolveNativeTmuxVisualization({ manifest, ...options } = {}) {
   const live = readLiveTmuxVisualizationSource({ manifest, ...options })
   if (live.state === "declared") return live.value === true
   if (live.state === "error") return false
+  if (!allowsBakedManifestFallback(live)) return false
   return readNativeTmuxVisualization(manifest)
 }
 
@@ -1654,29 +1844,39 @@ export function resolveNativeTmuxVisualization({ manifest, ...options } = {}) {
  * actually keeps, and a non-object at that placement is an error instead of a
  * bypass. `reason` is value-free by construction (`readFailureReason`): it
  * names a path and a class, never source text.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLiveOpenclawSource(options = {}) {
   const { directory, env, fileSystem } = resolveLiveReadOptions(options)
   let collected
   try {
-    collected = collectLiveConfigLayers({ directory, env, fileSystem, manifest: options.manifest })
+    collected = collectLiveConfigLayers({
+      directory,
+      env,
+      fileSystem,
+      manifest: options.manifest,
+      profileContext: options.profileContext,
+    })
   } catch (error) {
     return { state: "error", reason: readFailureReason(error) }
   }
 
   const failure = collected.loadFailures[0]
+  const profileField = profileResolutionField(collected.profileResolution)
   if (failure !== undefined) {
-    return { state: "error", path: failure.path, scope: failure.scope, reason: failure.reason }
+    return { state: "error", path: failure.path, scope: failure.scope, reason: failure.reason, ...profileField }
   }
 
   const declaration = findOpenclawDeclaration(collected.layers, collected.profileName)
-  if (declaration === undefined) return { state: "undeclared" }
+  if (declaration === undefined) return { state: "undeclared", ...profileField }
   if (!isPlainRecord(declaration.value)) {
-    return { state: "error", path: declaration.path, at: declaration.at, reason: `${declaration.at} is not an object` }
+    return { state: "error", path: declaration.path, at: declaration.at, reason: `${declaration.at} is not an object`, ...profileField }
   }
 
   const view = buildResolvedConfigView(collected, directory)
-  return { state: "declared", path: declaration.path, at: declaration.at, value: view.openclaw }
+  return { state: "declared", path: declaration.path, at: declaration.at, value: view.openclaw, ...profileField }
 }
 
 /**
@@ -1698,22 +1898,28 @@ export function readLiveOpenclawSource(options = {}) {
 export function resolveNativeOpenclaw({ manifest, ...options } = {}) {
   const live = readLiveOpenclawSource({ manifest, ...options })
   const diagnostics = []
+  const fallbackAllowed = allowsBakedManifestFallback(live)
+  const profileField = profileResolutionField(live.profileResolution)
+  noteProfileFallbackDisabled(diagnostics, live)
 
   if (live.state === "error") {
     const where = typeof live.path === "string" ? `${live.path}: ` : ""
     diagnostics.push(`Native V2 openclaw: ${where}live config could not be resolved (${live.reason}); openclaw stays disabled instead of using the installed manifest`)
-    return { state: live.state, config: undefined, diagnostics }
+    return { state: live.state, config: undefined, diagnostics, ...profileField }
   }
 
   if (live.state === "declared") {
-    const diff = openclawIdentityDiff(openclawIdentities(readNativeOpenclaw(manifest)), openclawIdentities(live.value))
-    if (diff.length > 0) {
-      diagnostics.push(`Native V2 openclaw: live config declares ${live.at} in ${live.path} (${diff.join("; ")}); using the live block wholesale. Reinstall to resync the manifest`)
+    if (fallbackAllowed) {
+      const diff = openclawIdentityDiff(openclawIdentities(readNativeOpenclaw(manifest)), openclawIdentities(live.value))
+      if (diff.length > 0) {
+        diagnostics.push(`Native V2 openclaw: live config declares ${live.at} in ${live.path} (${diff.join("; ")}); using the live block wholesale. Reinstall to resync the manifest`)
+      }
     }
-    return { state: live.state, path: live.path, config: live.value, diagnostics }
+    return { state: live.state, path: live.path, config: live.value, diagnostics, ...profileField }
   }
 
-  return { state: live.state, config: readNativeOpenclaw(manifest), diagnostics }
+  if (!fallbackAllowed) return { state: live.state, config: undefined, diagnostics, ...profileField }
+  return { state: live.state, config: readNativeOpenclaw(manifest), diagnostics, ...profileField }
 }
 
 /**
@@ -1888,10 +2094,14 @@ function declaredKeyBoolean(view, keys, readValue) {
  * - `error`: the chain could not be resolved at all; the caller fails closed.
  *
  * BAKED gates are absent from `gates` in both states: they never read the chain.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLiveGatesSource(options = {}) {
   try {
     const view = resolveNativePluginConfig(options)
+    const profileField = profileResolutionField(view?.profileResolution)
     const gates = {}
     const failedClosed = {}
     for (const gate of GATE_KEYS) {
@@ -1910,7 +2120,7 @@ export function readLiveGatesSource(options = {}) {
       }
       failedClosed[gate] = value.reason ?? "unconfirmed declaration"
     }
-    return { state: "resolved", gates, failedClosed }
+    return { state: "resolved", gates, failedClosed, ...profileField }
   } catch (error) {
     return { state: "error", reason: readFailureReason(error) }
   }
@@ -1971,8 +2181,10 @@ function releaseBakedDisabledToolGate({ manifest, gates, liveDisabledTools, diag
  * reinstall.
  */
 export function resolveNativeGates({ manifest, disabledTools: suppliedDisabledTools, ...options } = {}) {
-  const baked = readNativeGates(manifest)
   const live = readLiveGatesSource({ manifest, ...options })
+  const fallbackAllowed = allowsBakedManifestFallback(live)
+  const profileField = profileResolutionField(live.profileResolution)
+  const baked = fallbackAllowed ? readNativeGates(manifest) : readNativeGates(undefined)
   // A caller that already resolved the denylist passes it in (setup does, so the
   // chain is read once). Omitting it must not silently lose the release, so the
   // same authority is consulted here instead of treating "absent" as "declared
@@ -1980,13 +2192,14 @@ export function resolveNativeGates({ manifest, disabledTools: suppliedDisabledTo
   const liveDisabledTools = suppliedDisabledTools ?? resolveNativeDisabledLists({ manifest, ...options }).lists.tools
   const gates = { ...baked }
   const diagnostics = []
+  noteProfileFallbackDisabled(diagnostics, live)
   const liveGates = GATE_KEYS.filter((gate) => NATIVE_GATE_POLICY[gate] === "live")
   if (live.state === "error") {
     for (const gate of liveGates) gates[gate] = false
     if (liveGates.length > 0) {
       diagnostics.push(`Native V2 gate policy: live config unreadable (${live.reason ?? "unknown"}); ${liveGates.join(", ")} failed closed instead of using the installed manifest`)
     }
-    return { gates: Object.freeze(gates), diagnostics }
+    return { gates: Object.freeze(gates), diagnostics, ...profileField }
   }
   for (const gate of liveGates) {
     const failure = live.failedClosed?.[gate]
@@ -1998,14 +2211,16 @@ export function resolveNativeGates({ manifest, disabledTools: suppliedDisabledTo
     if (!Object.prototype.hasOwnProperty.call(live.gates, gate)) continue
     const value = live.gates[gate] === true
     gates[gate] = value
-    if (value !== baked[gate]) {
+    if (fallbackAllowed && value !== baked[gate]) {
       diagnostics.push(`Native V2 gate drift: ${gate} is ${value} in the live config but ${baked[gate]} in the installed manifest; using the live value. Reinstall to resync the manifest`)
     }
   }
   // The ONE baked gate whose recorded meaning is the denylist may be RELEASED by
   // the resolved live list. Every other baked gate keeps the manifest value.
-  releaseBakedDisabledToolGate({ manifest, gates, liveDisabledTools, diagnostics })
-  return { gates: Object.freeze(gates), diagnostics }
+  // When the manifest fallback is disabled the gate stays off: the baked gate
+  // cannot authorize a release.
+  if (fallbackAllowed) releaseBakedDisabledToolGate({ manifest, gates, liveDisabledTools, diagnostics })
+  return { gates: Object.freeze(gates), diagnostics, ...profileField }
 }
 
 // --- Native V2 default-mode switch (LIVE, opt-in, off on any doubt) ---
@@ -2068,6 +2283,9 @@ function defaultModeFailClosed(entry) {
  *
  * `declaredKeyBoolean` supplies the shared semantics: an unreadable layer and a
  * schema-refused value are `error`, never `undeclared`.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function resolveNativeDefaultUltrawork({ ...options } = {}) {
   let leaf
@@ -2172,10 +2390,14 @@ function readLiveDisabledList(view, name) {
  * list can never disagree with what a fresh install would bake from the same
  * file. Every list is reported here, including the ones the policy keeps BAKED,
  * so the policy is the ONLY thing that decides which list is enforced.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLiveDisabledListsSource(options = {}) {
   try {
     const view = resolveNativePluginConfig(options)
+    const profileField = profileResolutionField(view?.profileResolution)
     const failure = Array.isArray(view?.loadFailures) ? view.loadFailures[0] : undefined
     const lists = {}
     const failedClosed = {}
@@ -2194,9 +2416,9 @@ export function readLiveDisabledListsSource(options = {}) {
       lists[name] = [...value]
     }
     if (failure !== undefined) {
-      return { state: "error", path: failure.path, reason: failure.reason, lists, failedClosed, mcpScope: readMcpDisabledScope(view) }
+      return { state: "error", path: failure.path, reason: failure.reason, lists, failedClosed, mcpScope: readMcpDisabledScope(view), ...profileField }
     }
-    return { state: "resolved", lists, failedClosed, mcpScope: readMcpDisabledScope(view) }
+    return { state: "resolved", lists, failedClosed, mcpScope: readMcpDisabledScope(view), ...profileField }
   } catch (error) {
     return { state: "error", reason: readFailureReason(error) }
   }
@@ -2291,6 +2513,9 @@ export function resolveNativeDisabledLists({ manifest, ...options } = {}) {
   const baked = readBakedDisabledLists(manifest)
   const source = readLiveDisabledListsSource({ manifest, ...options })
   const diagnostics = []
+  const fallbackAllowed = allowsBakedManifestFallback(source)
+  const profileField = profileResolutionField(source.profileResolution)
+  noteProfileFallbackDisabled(diagnostics, source, "manifest denylist floor is kept; live releases are blocked")
   const lists = { ...baked }
   const live = {}
   const liveNames = Object.keys(DISABLED_LIST_DECLARATIONS)
@@ -2313,7 +2538,20 @@ export function resolveNativeDisabledLists({ manifest, ...options } = {}) {
       lists[name] = mergeUniqueStrings(baked[name], confirmed)
       diagnostics.push(`Native V2 disabled lists: ${DISABLED_LIST_DECLARATIONS[name]} kept the installed denylist plus the denies a readable layer confirmed ([${confirmed.join(", ")}]) even though a layer of the chain could not be read`)
     }
-    return { lists: deepFreeze(lists), live: deepFreeze(live), diagnostics }
+    return { lists: deepFreeze(lists), live: deepFreeze(live), diagnostics, ...profileField }
+  }
+  if (!fallbackAllowed) {
+    for (const [name, value] of Object.entries(source.lists ?? {})) live[name] = [...value]
+    for (const name of liveNames) {
+      const confirmed = Array.isArray(source.lists?.[name]) ? source.lists[name] : []
+      const merged = mergeUniqueStrings(baked[name], confirmed)
+      lists[name] = merged
+      if (JSON.stringify(merged) !== JSON.stringify(baked[name])) {
+        const added = confirmed.filter((entry) => !baked[name].includes(entry))
+        diagnostics.push(`Native V2 disabled lists: ${DISABLED_LIST_DECLARATIONS[name]} kept the installed denylist as a floor plus the live denies ([${added.join(", ")}]) because the manifest fallback is disabled; a release is not confirmed`)
+      }
+    }
+    return { lists: deepFreeze(lists), live: deepFreeze(live), diagnostics, ...profileField }
   }
   for (const [name, value] of Object.entries(source.lists ?? {})) live[name] = [...value]
   for (const name of liveNames) {
@@ -2333,7 +2571,7 @@ export function resolveNativeDisabledLists({ manifest, ...options } = {}) {
       diagnostics.push(`Native V2 disabled lists: ${DISABLED_LIST_DECLARATIONS[name]} is [${value.join(", ")}] in the live config but [${baked[name].join(", ")}] in the installed manifest; using the live list. Reinstall to resync the manifest`)
     }
   }
-  return { lists: deepFreeze(lists), live: deepFreeze(live), diagnostics }
+  return { lists: deepFreeze(lists), live: deepFreeze(live), diagnostics, ...profileField }
 }
 
 export function readNativeMcpPolicy(manifest) {
@@ -2365,22 +2603,26 @@ export function readNativeMcpPolicy(manifest) {
  *   allowlist, which is the backward-compatible half.
  * - `error`: the chain could not be read, or the authored value was refused.
  *   The caller must grant nothing.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLiveMcpEnvAllowlistSource(options = {}) {
   try {
     const view = resolveNativePluginConfig(options)
+    const profileField = profileResolutionField(view?.profileResolution)
     const failure = Array.isArray(view?.loadFailures) ? view.loadFailures[0] : undefined
-    if (failure !== undefined) return { state: "error", path: failure.path, scope: failure.scope, reason: failure.reason }
+    if (failure !== undefined) return { state: "error", path: failure.path, scope: failure.scope, reason: failure.reason, ...profileField }
     const declaration = view?.declarations?.mcp_env_allowlist
-    if (declaration === undefined || declaration.state === "undeclared") return { state: "undeclared" }
+    if (declaration === undefined || declaration.state === "undeclared") return { state: "undeclared", ...profileField }
     if (declaration.state === "error") {
-      return { state: "error", at: "mcp_env_allowlist", reason: "declared value was refused by the schema" }
+      return { state: "error", at: "mcp_env_allowlist", reason: "declared value was refused by the schema", ...profileField }
     }
     const values = view?.mcp_env_allowlist
     if (!Array.isArray(values)) {
-      return { state: "error", at: "mcp_env_allowlist", reason: "resolved value is not a string list" }
+      return { state: "error", at: "mcp_env_allowlist", reason: "resolved value is not a string list", ...profileField }
     }
-    return { state: "declared", values: [...values], sources: declaration.sources }
+    return { state: "declared", values: [...values], sources: declaration.sources, ...profileField }
   } catch (error) {
     return { state: "error", reason: readFailureReason(error) }
   }
@@ -2392,21 +2634,25 @@ export function readLiveMcpEnvAllowlistSource(options = {}) {
  * the installed value.
  */
 export function resolveNativeMcpEnvAllowlist({ manifest, ...options } = {}) {
-  const baked = readNativeMcpPolicy(manifest).envAllowlist
   const live = readLiveMcpEnvAllowlistSource({ manifest, ...options })
+  const fallbackAllowed = allowsBakedManifestFallback(live)
+  const baked = readNativeMcpPolicy(manifest).envAllowlist
   const diagnostics = []
+  const profileField = profileResolutionField(live.profileResolution)
+  noteProfileFallbackDisabled(diagnostics, live)
   if (live.state === "declared") {
-    if (JSON.stringify(live.values) !== JSON.stringify(baked)) {
+    if (fallbackAllowed && JSON.stringify(live.values) !== JSON.stringify(baked)) {
       diagnostics.push(`Native V2 MCP env allowlist: mcp_env_allowlist is [${live.values.join(", ")}] in the live config but [${baked.join(", ")}] in the installed manifest; using the live value. Reinstall to resync the manifest`)
     }
-    return { state: live.state, allowlist: [...live.values], diagnostics }
+    return { state: live.state, allowlist: [...live.values], diagnostics, ...profileField }
   }
   if (live.state === "error") {
     const where = typeof live.path === "string" ? `${live.path}: ` : ""
     diagnostics.push(`Native V2 MCP env allowlist: ${where}could not confirm mcp_env_allowlist (${live.reason ?? "unknown"}); no MCP env reference may expand (fail-closed)`)
-    return { state: live.state, allowlist: [], diagnostics }
+    return { state: live.state, allowlist: [], diagnostics, ...profileField }
   }
-  return { state: live.state, allowlist: [...baked], diagnostics }
+  if (!fallbackAllowed) return { state: live.state, allowlist: [], diagnostics, ...profileField }
+  return { state: live.state, allowlist: [...baked], diagnostics, ...profileField }
 }
 
 /**
@@ -2510,24 +2756,28 @@ export function readNativePreemptiveThreshold(manifest) {
  *   read/parsed, or the key was authored but refused. A threshold drives a
  *   compaction request, so an unconfirmed one is never used: the caller fails
  *   closed to the documented default instead of the stale manifest.
+ *
+ * `profileContext` (built by `resolveProfileContext`) is forwarded to the live
+ * chain reader; a profiled manifest without it fails closed.
  */
 export function readLivePreemptiveThresholdSource(options = {}) {
   try {
     const view = resolveNativePluginConfig(options)
+    const profileField = profileResolutionField(view?.profileResolution)
     const failure = Array.isArray(view?.loadFailures) ? view.loadFailures[0] : undefined
     if (failure !== undefined) {
-      return { state: "error", path: failure.path, scope: failure.scope, reason: failure.reason }
+      return { state: "error", path: failure.path, scope: failure.scope, reason: failure.reason, ...profileField }
     }
     const declaration = view?.declarations?.[PREEMPTIVE_THRESHOLD_DECLARATION]
-    if (declaration === undefined || declaration.state === "undeclared") return { state: "undeclared" }
+    if (declaration === undefined || declaration.state === "undeclared") return { state: "undeclared", ...profileField }
     if (declaration.state === "error") {
-      return { state: "error", at: PREEMPTIVE_THRESHOLD_DECLARATION, reason: "declared value was refused by the schema" }
+      return { state: "error", at: PREEMPTIVE_THRESHOLD_DECLARATION, reason: "declared value was refused by the schema", ...profileField }
     }
     const value = view?.experimental?.preemptive_compaction_threshold
     if (!isPreemptiveThreshold(value)) {
-      return { state: "error", at: PREEMPTIVE_THRESHOLD_DECLARATION, reason: "declared value is not a fraction in (0, 1]" }
+      return { state: "error", at: PREEMPTIVE_THRESHOLD_DECLARATION, reason: "declared value is not a fraction in (0, 1]", ...profileField }
     }
-    return { state: "declared", value, sources: declaration.sources }
+    return { state: "declared", value, sources: declaration.sources, ...profileField }
   } catch (error) {
     return { state: "error", reason: readFailureReason(error) }
   }
@@ -2544,21 +2794,25 @@ export function readLivePreemptiveThresholdSource(options = {}) {
  * to a manifest value the runtime could not verify.
  */
 export function resolveNativePreemptiveThreshold({ manifest, ...options } = {}) {
-  const baked = readNativePreemptiveThreshold(manifest)
   const live = readLivePreemptiveThresholdSource({ manifest, ...options })
+  const fallbackAllowed = allowsBakedManifestFallback(live)
+  const baked = readNativePreemptiveThreshold(manifest)
   const diagnostics = []
+  const profileField = profileResolutionField(live.profileResolution)
+  noteProfileFallbackDisabled(diagnostics, live)
   if (live.state === "declared") {
-    if (baked !== undefined && baked !== live.value) {
+    if (fallbackAllowed && baked !== undefined && baked !== live.value) {
       diagnostics.push(`Native V2 preemptive compaction: threshold is ${live.value} in the live config but ${baked} in the installed manifest; using the live value. Reinstall to resync the manifest`)
     }
-    return { state: live.state, value: live.value, diagnostics }
+    return { state: live.state, value: live.value, diagnostics, ...profileField }
   }
   if (live.state === "error") {
     const where = typeof live.path === "string" ? `${live.path}: ` : ""
     diagnostics.push(`Native V2 preemptive compaction: ${where}live config could not confirm the threshold (${live.reason}); using the documented ${NATIVE_PREEMPTIVE_COMPACTION_THRESHOLD_DEFAULT} default instead of the installed manifest`)
-    return { state: live.state, value: NATIVE_PREEMPTIVE_COMPACTION_THRESHOLD_DEFAULT, diagnostics }
+    return { state: live.state, value: NATIVE_PREEMPTIVE_COMPACTION_THRESHOLD_DEFAULT, diagnostics, ...profileField }
   }
-  return { state: live.state, value: baked ?? NATIVE_PREEMPTIVE_COMPACTION_THRESHOLD_DEFAULT, diagnostics }
+  if (!fallbackAllowed) return { state: live.state, value: NATIVE_PREEMPTIVE_COMPACTION_THRESHOLD_DEFAULT, diagnostics, ...profileField }
+  return { state: live.state, value: baked ?? NATIVE_PREEMPTIVE_COMPACTION_THRESHOLD_DEFAULT, diagnostics, ...profileField }
 }
 
 /**

@@ -49,6 +49,7 @@ import {
   parseJsoncText,
   resolveNativePluginConfig,
 } from "./opencode/rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "./opencode/rigel-v2-native-profile.mjs"
 import { stripLegacyGoalToolPermission } from "./opencode/rigel-v2-native-goal-quarantine.mjs"
 import { rewriteLegacyDelegationToolExamples } from "./build/rigel-v2-native-prompt-tools.mjs"
 import { readBundledVersion, runPluginConfig, withProcessEnv } from "./build-target-agent-plugin-config.mjs"
@@ -157,6 +158,7 @@ export async function buildTargetAgentManifest(options = {}) {
     home: sandboxHome,
     ...(provisionedRoot ? { extra: { OMO_PROFILE: "gabo" } } : {}),
   })
+  const profileContext = resolveProfileContext({ env: isolatedEnv })
   const directory = directoryOption ? path.resolve(directoryOption) : sandboxHome
   fs.mkdirSync(directory, { recursive: true })
 
@@ -168,8 +170,8 @@ export async function buildTargetAgentManifest(options = {}) {
       // about to be neutralized for `disabled_agents` (see below). This view is
       // the one the manifest records: `metadata.global.disabled.agents` must keep
       // naming the install-time denylist so the runtime filters the roster.
-      const pluginView = resolveNativePluginConfig({ directory, env: isolatedEnv })
-      const manifestOpenclaw = resolveManifestOpenclaw({ directory, env: isolatedEnv, pluginView, stagedConfigPath })
+      const pluginView = resolveNativePluginConfig({ directory, env: isolatedEnv, profileContext })
+      const manifestOpenclaw = resolveManifestOpenclaw({ directory, env: isolatedEnv, pluginView, stagedConfigPath, profileContext })
       // A disabled agent must still have a DEFINITION in the manifest, or removing
       // it from `disabled_agents` later could not register it without a
       // reinstall. The plugin pipeline returns NO record for a denied agent

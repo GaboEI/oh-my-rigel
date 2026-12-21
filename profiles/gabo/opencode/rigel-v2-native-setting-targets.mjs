@@ -10,8 +10,10 @@
  * - project configs are `<dir>/.omo/omo.jsonc` (or `.json`) collected from
  *   `directory` upward, STOPPING at `home`, with a symlinked `.omo` directory or
  *   a symlinked config file skipped exactly as the reader skips them;
- * - the active profile is `OMO_PROFILE`, then `OCX_PROFILE`, then the tail of
- *   `OPENCODE_CONFIG_DIR`, then the manifest's `metadata.profile`.
+ * - the active profile is the injected startup `profileContext` when present,
+ *   else `resolveProfileName` from the shared profile authority (`OMO_PROFILE`,
+ *   then `OCX_PROFILE`, then the tail of `OPENCODE_CONFIG_DIR`, then the
+ *   manifest's `metadata.profile`).
  *
  * The reader folds layers PLACEMENT-MAJOR: every layer contributes root, then
  * `[opencode]`, then `profiles.<P>`, then `profiles.<P>.[opencode]`. Within one
@@ -26,6 +28,7 @@ import { EMPTY_JSONC_DOCUMENT, isPlainObject } from "./rigel-v2-native-jsonc-par
 import { isSymlinkPath, readJsoncFile } from "./rigel-v2-native-jsonc-write.mjs"
 import { readJsoncValue } from "./rigel-v2-native-jsonc-edit.mjs"
 import { SETTING_WRITE_ERRORS, SettingWriteError } from "./rigel-v2-native-setting-errors.mjs"
+import { resolveProfileName } from "./rigel-v2-native-profile.mjs"
 
 const MAX_PROJECT_CONFIG_DIRECTORY_DEPTH = 256
 const HARNESS_BLOCK = "[opencode]"
@@ -77,17 +80,10 @@ function findProjectConfigPathsFarthestFirst({ directory, home, accountHome, fil
   return nearestFirst.reverse()
 }
 
-/** Port of the reader's profile resolution. */
-export function resolveActiveProfile({ env, manifest } = {}) {
-  const direct = env?.OMO_PROFILE || env?.OCX_PROFILE
-  if (typeof direct === "string" && direct.length > 0) return direct
-  const opencodeConfigDir = env?.OPENCODE_CONFIG_DIR
-  const match = typeof opencodeConfigDir === "string"
-    ? /(?:^|[\\/])profiles[\\/]([^\\/]+)[\\/]*$/.exec(opencodeConfigDir)
-    : null
-  if (typeof match?.[1] === "string" && match[1].length > 0) return match[1]
-  const fromManifest = manifest?.metadata?.profile
-  return typeof fromManifest === "string" && fromManifest.length > 0 ? fromManifest : undefined
+/** Thin alias over the shared profile authority (`rigel-v2-native-profile.mjs`). */
+export function resolveActiveProfile({ env, manifest, profileContext } = {}) {
+  if (profileContext !== undefined) return profileContext.profileName
+  return resolveProfileName(env, manifest)
 }
 
 function resolveHome({ env, home } = {}) {
@@ -111,7 +107,7 @@ function resolveDirectory({ directory } = {}) {
  * `home` is a parameter, never `os.homedir()`, so a caller cannot inherit the
  * real machine by accident.
  */
-export function resolveSettingPaths({ env, home, directory, accountHome, manifest, fileSystem } = {}) {
+export function resolveSettingPaths({ env, home, directory, accountHome, manifest, profileContext, fileSystem } = {}) {
   if (fileSystem === undefined) {
     throw new SettingWriteError(SETTING_WRITE_ERRORS.MISSING_FILE_SYSTEM, "a settings write requires an injected file system")
   }
@@ -122,7 +118,7 @@ export function resolveSettingPaths({ env, home, directory, accountHome, manifes
   return {
     home: resolvedHome,
     directory: resolvedDirectory,
-    profileName: resolveActiveProfile({ env, manifest }),
+    profileName: resolveActiveProfile({ env, manifest, profileContext }),
     userPath,
     projectPaths,
     layers: [{ path: userPath, scope: "user" }, ...projectPaths.map((entry) => ({ path: entry, scope: "project" }))],
@@ -213,11 +209,11 @@ function readTargetLayer({ fileSystem, filePath }) {
  * write target, the current bytes of that target, and the text an edit starts
  * from (an empty document when the file does not exist yet).
  */
-export function resolveSettingTarget({ env, home, directory, accountHome, manifest, fileSystem, settingPath, placement } = {}) {
+export function resolveSettingTarget({ env, home, directory, accountHome, manifest, profileContext, fileSystem, settingPath, placement } = {}) {
   if (fileSystem === undefined) {
     throw new SettingWriteError(SETTING_WRITE_ERRORS.MISSING_FILE_SYSTEM, "a settings write requires an injected file system")
   }
-  const paths = resolveSettingPaths({ env, home, directory, accountHome, manifest, fileSystem })
+  const paths = resolveSettingPaths({ env, home, directory, accountHome, manifest, profileContext, fileSystem })
   const layers = paths.layers.map((layer) => ({ ...layer, ...readJsoncFile({ fileSystem, filePath: layer.path }) }))
   const target = chooseSettingWriteTarget({ layers, profileName: paths.profileName, settingPath, placement })
   const read = readTargetLayer({ fileSystem, filePath: target.path })

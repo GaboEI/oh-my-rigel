@@ -51,8 +51,8 @@ function thrownFailure(error) {
 }
 
 /** The layer view plus the current effective value of one entry. */
-function readCurrent(entry, { env, home, directory, accountHome, manifest, fileSystem }) {
-  const paths = resolveSettingPaths({ env, home, directory, accountHome, manifest, fileSystem })
+function readCurrent(entry, { env, home, directory, accountHome, manifest, profileContext, fileSystem }) {
+  const paths = resolveSettingPaths({ env, home, directory, accountHome, manifest, profileContext, fileSystem })
   const layers = paths.layers.map((layer) => ({ ...layer, ...readJsoncFile({ fileSystem, filePath: layer.path }) }))
   const current = readEffectiveSetting({ entry, profileName: paths.profileName, layers })
   return {
@@ -134,6 +134,7 @@ function mutateAction(input, options) {
     directory: options.directory,
     accountHome: options.accountHome,
     manifest: options.manifest,
+    profileContext: options.profileContext,
     fileSystem: options.fileSystem,
     now: options.now,
     setting: toSettingDescriptor(entry),

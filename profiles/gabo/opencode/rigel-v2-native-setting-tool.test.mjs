@@ -142,6 +142,19 @@ describe("#given the rigel_setting tool read path", () => {
     expect(payload.layers).toEqual([{ path: space.userConfig, scope: "user", exists: true, ok: true }])
   })
 
+  test("#when profileContext is injected #then it wins over the env and manifest profiles", async () => {
+    const space = sandbox()
+    const tool = toolFor(space, {
+      env: { OMO_PROFILE: "from-env" },
+      manifest: { metadata: { profile: "from-manifest" } },
+      profileContext: Object.freeze({ profileName: "injected", manifestProfile: "from-manifest", selector: "manifest" }),
+    })
+    const { payload } = await run(tool, { action: "get", key: MONITOR_ENABLED })
+
+    expect(payload.ok).toBe(true)
+    expect(payload.profileName).toBe("injected")
+  })
+
   test("#when a higher profile section omits a scalar leaf #then replacement defaults win over the lower section", async () => {
     const space = sandbox(`{
   "[opencode]": { "monitor": { "enabled": true, "max_runtime_ms": 1000 } },

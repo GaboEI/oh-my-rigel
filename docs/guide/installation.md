@@ -901,7 +901,7 @@ Merge rules:
 - Plain objects: deep merged recursively (prototype-pollution safe)
 - Scalars and arrays: override replaces base value
 - `mcp_env_allowlist`: **user-layer only** for security; project layers cannot extend it
-- Profile activation: `OMO_PROFILE` > `OCX_PROFILE` > `OPENCODE_CONFIG_DIR` tail `profiles/<name>` > none
+- Profile activation: `OMO_PROFILE` > `OCX_PROFILE` > `OPENCODE_CONFIG_DIR` tail `profiles/<name>` > none; no default profiles ship; profiles are inert until activated. Native Rigel V2 runtime only. In a profiled installation of the native Rigel V2 runtime, the startup context adds `manifest.metadata.profile` as a fallback after the env/config-dir sources; the manifest supplies only the profile name, never model values. Effective order is env > config-dir > manifest > none, and an explicit selector wins over a different manifest profile. An invalid manifest profile, a profiled installation whose live reader lacks the startup context, or a promised profile absent from the live chain fails closed with no profile keys applied and a diagnostic. Not applicable to Senpi, Codex, or the shared loader
 
 Schema autocomplete in your editor:
 

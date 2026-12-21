@@ -238,7 +238,7 @@ Defaults                   (Zod schema defaults)
 ```
 
 - Harness blocks: `[opencode]` (freeform plugin config), `[senpi]` / `[codex]` (typed shared keys)
-- Profile activation: `OMO_PROFILE` > `OCX_PROFILE` (`ocx oc -p <name>`) > `OPENCODE_CONFIG_DIR` tail `profiles/<name>` > none; no default profiles ship
+- Profile activation: `OMO_PROFILE` > `OCX_PROFILE` (`ocx oc -p <name>`) > `OPENCODE_CONFIG_DIR` tail `profiles/<name>` > none; no default profiles ship; profiles are inert until activated. Native Rigel V2 runtime only: startup context adds manifest `metadata.profile` as fallback after env/config-dir (env > config-dir > manifest > none); the manifest supplies only the profile name, never model values; an invalid manifest profile, a profiled installation whose live reader lacks the startup context, or a promised profile absent from the live chain fails closed with no profile keys applied and a diagnostic; an explicit selector wins over a different manifest profile
 - `models` catalog: a `model` string matching a catalog key resolves to the entry's model id and fills unset tuning; site tuning wins; `[harness]` blocks can override entries
 - Merge: plain objects deep-merge recursively (prototype-pollution safe); scalars and arrays replace
 - `mcp_env_allowlist` + `browser_automation_engine.playwright_mcp_args`: **user-layer only** (incl. the user's own profile block); project layers cannot extend them

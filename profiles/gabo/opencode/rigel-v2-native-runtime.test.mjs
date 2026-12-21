@@ -1627,7 +1627,21 @@ test("native runtime hands the /rigel_setting surfaces the manifest profile when
   const userConfig = join(home, ".omo", "omo.jsonc")
   mkdirSync(join(home, ".omo"), { recursive: true })
   mkdirSync(directory, { recursive: true })
-  writeFileSync(userConfig, `{\n  "profiles": { "gabo": { "[opencode]": { "monitor": { "enabled": false } } } }\n}\n`)
+  writeFileSync(userConfig, `${JSON.stringify({
+    profiles: {
+      gabo: {
+        exclude_models: ["xiaomi/mimo-v2.6-pro"],
+        categories: {
+          "audit-lane": {
+            description: "Profile verification lane",
+            model: "xiaomi/mimo-v2.6-pro",
+            fallback_models: ["anthropic/claude-opus-5-5"],
+          },
+        },
+        "[opencode]": { monitor: { enabled: false } },
+      },
+    },
+  }, null, 2)}\n`)
   const savedEnv = { OMO_PROFILE: process.env.OMO_PROFILE, OCX_PROFILE: process.env.OCX_PROFILE, OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR, HOME: process.env.HOME }
   const originalMetadata = nativeManifest.metadata
   delete process.env.OMO_PROFILE
@@ -1635,13 +1649,26 @@ test("native runtime hands the /rigel_setting surfaces the manifest profile when
   delete process.env.OPENCODE_CONFIG_DIR
   process.env.HOME = home
   nativeManifest.metadata = { profile: "gabo" }
-  const added = []
-  const commands = new Map()
-  const deliveries = []
-  try {
+  const startHarness = async () => {
+    const added = []
+    const commands = new Map()
+    const deliveries = []
+    const creates = []
     const dispose = await plugin.setup({
       ...editorCaptureContext().context,
       location: { directory },
+      agent: {
+        list: async () => ({ data: [
+          { id: "Sisyphus-Junior", name: "Sisyphus-Junior", mode: "subagent" },
+          { id: "explore", name: "Explore", mode: "subagent" },
+        ] }),
+        transform: async (callback) => { callback({ update() {}, default() {} }); return { dispose() {} } },
+        reload: async () => {},
+      },
+      model: { list: async () => ({ data: [
+        { providerID: "xiaomi", id: "mimo-v2.6-pro", enabled: true },
+        { providerID: "anthropic", id: "claude-opus-5-5", enabled: true },
+      ] }) },
       tool: {
         transform: async (callback) => {
           callback({ add: (definition) => added.push(definition), get: () => undefined })
@@ -1656,31 +1683,55 @@ test("native runtime hands the /rigel_setting surfaces the manifest profile when
       },
       session: {
         hook: async () => ({ dispose() {} }),
-        create: async () => ({ data: { id: "ses_native" } }),
+        create: async (input) => { creates.push(input); return { data: { id: "ses_native" } } },
         prompt: async (arg) => { deliveries.push(arg); return { data: {} } },
+        wait: async () => {},
+        context: async () => [{ type: "assistant", content: [{ type: "text", text: "done" }] }],
       },
     })
+    return { added, commands, deliveries, creates, dispose }
+  }
+  try {
+    const first = await startHarness()
     try {
-      const tool = added.find((definition) => definition?.name === "rigel_setting")
+      const tool = first.added.find((definition) => definition?.name === "rigel_setting")
       expect(typeof tool?.execute).toBe("function")
       const read = async () => JSON.parse((await tool.execute({ action: "get", key: "[opencode].monitor.enabled" })).content)
       const fromManifest = await read()
       expect(fromManifest.ok).toBe(true)
       expect(fromManifest.profileName).toBe("gabo")
       expect(fromManifest.layers).toEqual([{ path: userConfig, scope: "user", exists: true, ok: true }])
-      // An explicit `OMO_PROFILE` still wins over the manifest fallback.
-      process.env.OMO_PROFILE = "explicit"
-      expect((await read()).profileName).toBe("explicit")
-      delete process.env.OMO_PROFILE
       // The command folds the same layers: the resolved sandbox user config it
       // renders can only appear when setup handed it `env`/`home`/`manifest`.
-      const command = commands.get("rigel_setting")
+      const command = first.commands.get("rigel_setting")
       expect(typeof command?.execute).toBe("function")
       await command.execute({ sessionID: "ses_native", prompt: { text: "" } })
-      expect(deliveries).toHaveLength(1)
-      expect(deliveries[0].text).toContain(userConfig)
+      expect(first.deliveries).toHaveLength(1)
+      expect(first.deliveries[0].text).toContain(userConfig)
+      // Profile-only `categories` and `exclude_models` reach the live reader
+      // through the startup profile context: the category is selectable and
+      // its excluded pin routes to the configured fallback instead of the
+      // built-in chain.
+      const taskTool = first.added.find((definition) => definition?.name === "rigel_task")
+      expect(typeof taskTool?.execute).toBe("function")
+      expect(taskTool.input.properties.category.enum).toContain("audit-lane")
+      const delegated = await taskTool.execute({ category: "audit-lane", prompt: "Verify." }, { sessionID: "ses_native" })
+      expect(delegated.metadata).toMatchObject({ sessionID: "ses_native" })
+      expect(first.creates[0]?.model).toMatchObject({ providerID: "anthropic", id: "claude-opus-5-5" })
     } finally {
-      await dispose()
+      await first.dispose()
+    }
+    // An explicit `OMO_PROFILE` still wins over the manifest fallback: the
+    // startup context resolves once, so the override is present at setup.
+    process.env.OMO_PROFILE = "explicit"
+    const second = await startHarness()
+    try {
+      const explicitTool = second.added.find((definition) => definition?.name === "rigel_setting")
+      const readExplicit = async () => JSON.parse((await explicitTool.execute({ action: "get", key: "[opencode].monitor.enabled" })).content)
+      expect((await readExplicit()).profileName).toBe("explicit")
+    } finally {
+      await second.dispose()
+      delete process.env.OMO_PROFILE
     }
   } finally {
     if (originalMetadata === undefined) delete nativeManifest.metadata

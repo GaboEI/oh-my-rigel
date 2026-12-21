@@ -30,6 +30,7 @@ import {
   resolveNativePluginConfig,
   resolveNativePreemptiveThreshold,
 } from "./rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { PREEMPTIVE_COMPACTION_THRESHOLD } from "./rigel-v2-native-preemptive-compaction.mjs"
 
 const created = []
@@ -42,8 +43,9 @@ function makeFixture() {
   created.push(home)
   const writeUser = (text) => writeFileSync(join(home, ".omo", "omo.jsonc"), text)
   const writeProject = (text) => writeFileSync(join(project, ".omo", "omo.jsonc"), text)
-  const resolve = (env = {}) => resolveNativePluginConfig({
+  const resolve = (env = {}, options = {}) => resolveNativePluginConfig({
     directory: project,
+    ...options,
     env: { HOME: home, USERPROFILE: home, ...env },
   })
   return { home, project, writeUser, writeProject, resolve }
@@ -202,6 +204,125 @@ describe("#given a selected profile", () => {
     expect(withGabo.goal.enabled).toBe(true)
     expect(withOther.monitor.enabled).toBe(true)
     expect(withOther.goal).toBeUndefined()
+  })
+})
+
+describe("#given a manifest whose metadata names a profile", () => {
+  const manifest = { metadata: { profile: "gabo" } }
+  const writeGaboProfile = (fixture) => fixture.writeUser(JSON.stringify({
+    profiles: {
+      gabo: {
+        categories: { "profile-lane": { model: "openai/gpt-6-luna-fast" } },
+        disabled_skills: ["profile-skill"],
+        exclude_models: ["profile-model-*"],
+        openclaw: { enabled: true, gateways: {}, hooks: {} },
+        "[opencode]": { monitor: { enabled: true }, disabled_tools: ["profile-tool"] },
+        "[native]": { monitor: { enabled: false }, categories: { "native-lane": { model: "vendor/native-lane" } } },
+        "[senpi]": { disabled_skills: ["senpi-skill"] },
+        "[codex]": { disabled_skills: ["codex-skill"] },
+      },
+    },
+  }))
+
+  test("#when env declares no profile but the reader receives the startup context #then the five operational keys apply and the other harness blocks stay inert", () => {
+    // given
+    const fixture = makeFixture()
+    writeGaboProfile(fixture)
+    const env = {}
+    // when
+    const view = fixture.resolve(env, { manifest, profileContext: resolveProfileContext({ env, manifest }) })
+    // then
+    expect(view.categories["profile-lane"]).toEqual({ model: "openai/gpt-6-luna-fast" })
+    expect(view.disabled.skills).toEqual(["profile-skill"])
+    expect(view.exclude_models).toEqual(["profile-model-*"])
+    expect(view.openclaw).toEqual({ enabled: true, gateways: {}, hooks: {} })
+    expect(view.monitor.enabled).toBe(true)
+    expect(view.disabled.tools).toEqual(["profile-tool"])
+    // `[native]`, `[senpi]` and `[codex]` are accepted profile keys but belong
+    // to other harnesses: the OpenCode view must not project them.
+    expect(view.categories["native-lane"]).toBeUndefined()
+    expect(view.disabled.skills).not.toContain("senpi-skill")
+    expect(view.disabled.skills).not.toContain("codex-skill")
+  })
+
+  test("#when the manifest declares no profile and env selects none #then profile keys are ignored", () => {
+    // given
+    const fixture = makeFixture()
+    writeGaboProfile(fixture)
+    const env = {}
+    const unprofiledManifest = { metadata: { global: {} } }
+    // when
+    const view = fixture.resolve(env, {
+      manifest: unprofiledManifest,
+      profileContext: resolveProfileContext({ env, manifest: unprofiledManifest }),
+    })
+    // then
+    expect(view.monitor).toBeUndefined()
+    expect(view.categories).toEqual({})
+    expect(view.exclude_models).toEqual([])
+    expect(view.disabled.skills).toEqual([])
+    expect(view.openclaw).toBeUndefined()
+  })
+
+  test("#when an explicit env profile differs from the manifest profile #then the env profile wins", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(JSON.stringify({
+      profiles: {
+        gabo: { "[opencode]": { monitor: { enabled: false } }, exclude_models: ["gabo-model"] },
+        explicit: { "[opencode]": { monitor: { enabled: true } }, exclude_models: ["explicit-model"] },
+      },
+    }))
+    const env = { OMO_PROFILE: "explicit" }
+    // when
+    const view = fixture.resolve(env, { manifest, profileContext: resolveProfileContext({ env, manifest }) })
+    // then
+    expect(view.monitor.enabled).toBe(true)
+    expect(view.exclude_models).toEqual(["explicit-model"])
+  })
+
+  test("#when metadata.profile is invalid #then profile keys fail closed and a diagnostic names the invalid manifest", () => {
+    for (const profile of ["", 42, null]) {
+      // given
+      const fixture = makeFixture()
+      writeGaboProfile(fixture)
+      const invalidManifest = { metadata: { profile } }
+      // when
+      const view = fixture.resolve({}, { manifest: invalidManifest })
+      // then
+      expect(view.monitor, `profile=${String(profile)}`).toBeUndefined()
+      expect(view.categories).toEqual({})
+      expect(view.exclude_models).toEqual([])
+      expect(view.diagnostics.some((line) => line.includes("metadata.profile") && line.includes("invalid"))).toBe(true)
+    }
+  })
+
+  test("#when the manifest is profiled but the reader receives no profileContext #then profile keys fail closed with a diagnostic", () => {
+    // given
+    const fixture = makeFixture()
+    writeGaboProfile(fixture)
+    // when
+    const view = fixture.resolve({}, { manifest })
+    // then
+    expect(view.monitor).toBeUndefined()
+    expect(view.categories).toEqual({})
+    expect(view.exclude_models).toEqual([])
+    expect(view.diagnostics.some((line) => line.includes("no profileContext"))).toBe(true)
+  })
+
+  test("#when the manifest promises a profile missing from the live chain #then profile keys fail closed with a diagnostic", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(JSON.stringify({
+      profiles: { other: { "[opencode]": { monitor: { enabled: true } }, exclude_models: ["other-model"] } },
+    }))
+    const env = {}
+    // when
+    const view = fixture.resolve(env, { manifest, profileContext: resolveProfileContext({ env, manifest }) })
+    // then
+    expect(view.monitor).toBeUndefined()
+    expect(view.exclude_models).toEqual([])
+    expect(view.diagnostics.some((line) => line.includes('profile "gabo"') && line.includes("absent"))).toBe(true)
   })
 })
 

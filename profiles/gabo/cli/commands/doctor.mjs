@@ -10,6 +10,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { compareNativeVersions, deriveNativeMinOpenCodeVersion, readLiveAgentOverridesSource } from "../../opencode/rigel-v2-native-config.mjs"
+import nativeAgentManifest from "../../opencode/rigel-v2-native-agent-manifest.mjs"
+import { resolveProfileContext } from "../../opencode/rigel-v2-native-profile.mjs"
 import { AGENT_MODEL_CHAINS, agentChain, categoryChain, resolveFallbackModel } from "../../opencode/rigel-v2-native-model-chains.mjs"
 import { excludedModelPattern } from "../../opencode/rigel-v2-native-excluded-models.mjs"
 import { mergeCategories, normalizeUserChain, normalizeUserChainEntry } from "../../opencode/rigel-v2-native-categories.mjs"
@@ -490,9 +492,19 @@ function describeCategoryChainForDoctor(name, userConfig, rows, excludeModels) {
     excludeModels,
     builtInNotReachedReason: "explicit omo.json model suppresses the built-in chain",
   })
+  let status = start ? "resolved" : "unavailable"
   let reason
   if (!start) {
-    const excludedBy = rawRungs.map((rung) => rungExcludedBy(rung, excludeModels)).find((pattern) => pattern !== undefined)
+    const effectiveRungs = explicit
+      ? [...(explicitModels ?? (pinRung ? [pinRung] : [])), ...fallbackRungs]
+      : canonical
+    const effectiveExcludedBy = effectiveRungs.map((rung) => rungExcludedBy(rung, excludeModels))
+    const allEffectiveExcluded = effectiveRungs.length > 0
+      && effectiveExcludedBy.every((pattern) => pattern !== undefined)
+    const excludedBy = allEffectiveExcluded
+      ? effectiveExcludedBy.find((pattern) => pattern !== undefined)
+      : rawRungs.map((rung) => rungExcludedBy(rung, excludeModels)).find((pattern) => pattern !== undefined)
+    if (allEffectiveExcluded) status = "blocked"
     if (explicit && pin && excludedBy !== undefined) {
       reason = `pinned model ${pin} is excluded by exclude_models "${excludedBy}"`
     } else if (excludedBy !== undefined) {
@@ -505,7 +517,7 @@ function describeCategoryChainForDoctor(name, userConfig, rows, excludeModels) {
   }
   return {
     name,
-    status: start ? "resolved" : "unavailable",
+    status,
     model: startSelector ?? null,
     chain: chainSelectors,
     rungs,
@@ -516,13 +528,18 @@ function describeCategoryChainForDoctor(name, userConfig, rows, excludeModels) {
 function describeAgentChainForDoctor(name, agentOverrides, rows, excludeModels) {
   const override = agentOverrideFor(agentOverrides, name)
   const overridePresent = isPlainRecord(override)
+  const declaredOverrideRungs = overridePresent ? (agentOverrideChain(override) ?? []) : []
   const overrideRungs = overridePresent
-    ? (agentOverrideChain(override) ?? []).map((rung) => ({ ...rung, source: "omo.json" }))
+    ? (agentOverrideChain(override, excludeModels) ?? []).map((rung) => ({ ...rung, source: "omo.json" }))
     : []
   const canonical = (agentChain(name) ?? []).map((entry) => normalizeDeclaredRung(entry, "built-in")).filter(Boolean)
-  const rawRungs = [...overrideRungs, ...canonical]
-  const configured = overrideRungs.length > 0
-  const start = overridePresent && configured ? resolveAgentDelegationModel(override, rows, excludeModels) : undefined
+  const rawRungs = [...declaredOverrideRungs.map((rung) => ({ ...rung, source: "omo.json" })), ...canonical]
+  const configured = declaredOverrideRungs.length > 0
+  const fullyExcluded = overridePresent && configured && overrideRungs.length === 0
+  const excludedBy = fullyExcluded
+    ? declaredOverrideRungs.map((rung) => rungExcludedBy(rung, excludeModels)).find((pattern) => pattern !== undefined)
+    : undefined
+  const start = overridePresent && configured && !fullyExcluded ? resolveAgentDelegationModel(override, rows, excludeModels) : undefined
   const effective = resolveEffectiveChain({ agent: name, agentOverrides, excludeModels })
   const fallbackChain = Array.isArray(effective) ? effective : []
   const startSelector = start ? modelSelectorOfRef(start) : undefined
@@ -540,12 +557,12 @@ function describeAgentChainForDoctor(name, agentOverrides, rows, excludeModels) 
   })
   let status = start ? "resolved" : "inherits-global"
   let reason
-  if (!start && overridePresent && configured) {
+  if (!start && overridePresent && configured && fullyExcluded && excludedBy !== undefined) {
+    status = "blocked"
+    reason = `configured agent chain is fully excluded by exclude_models "${excludedBy}"`
+  } else if (!start && overridePresent && configured) {
     status = "unavailable"
-    const excludedBy = overrideRungs.map((rung) => rungExcludedBy(rung, excludeModels)).find((pattern) => pattern !== undefined)
-    reason = excludedBy !== undefined
-      ? `configured agent model is excluded by exclude_models "${excludedBy}"`
-      : "configured agent chain has no rung available in the local model inventory"
+    reason = "configured agent chain has no rung available in the local model inventory"
   } else if (!start) {
     reason = overridePresent
       ? "omo.json agent entry declares no model; inherits the OpenCode global"
@@ -562,9 +579,11 @@ function describeAgentChainForDoctor(name, agentOverrides, rows, excludeModels) 
 }
 
 function buildModelChainsReport(io) {
+  const manifest = io.manifest ?? nativeAgentManifest
+  const profileContext = resolveProfileContext({ env: io.env ?? {}, manifest })
   let source
   try {
-    source = readLiveAgentOverridesSource({ home: io.home, env: io.env ?? {} })
+    source = readLiveAgentOverridesSource({ home: io.home, env: io.env ?? {}, manifest, profileContext })
   } catch (error) {
     source = { state: "error", reason: error instanceof Error ? error.message : String(error) }
   }

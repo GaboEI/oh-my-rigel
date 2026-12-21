@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { readLiveAgentOverridesSource, resolveNativePluginConfig } from "./rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { agentOverrideChain, resolveAgentDelegationModel, resolveEffectiveChain } from "./rigel-v2-native-explicit-chain.mjs"
 import { excludedModelPattern, isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
@@ -173,6 +174,31 @@ describe("exclude_models config resolution", () => {
       "grok-4.7",
     ].sort())
     expect(readFileSync(file).equals(before)).toBe(true)
+  })
+
+  test("a manifest-selected profile applies its exclude_models without OMO_PROFILE", () => {
+    const home = tempDir("rigel-exclude-manifest-")
+    const project = join(home, "project")
+    mkdirSync(join(project, ".omo"), { recursive: true })
+    writeLiveConfig(home, {
+      profiles: {
+        gabo: {
+          exclude_models: ["claude-fable-*"],
+          "[opencode]": { exclude_models: ["openai/gpt-6.1-sol"] },
+        },
+      },
+    })
+    writeFileSync(join(project, ".omo", "omo.jsonc"), JSON.stringify({ exclude_models: ["grok-4.7"] }))
+    const env = { HOME: home, USERPROFILE: home }
+    const manifest = { metadata: { profile: "gabo" } }
+    const profileContext = resolveProfileContext({ env, manifest })
+
+    const source = readLiveAgentOverridesSource({ home, env, manifest, profileContext })
+    expect(source.state).toBe("loaded")
+    expect([...source.exclude_models].sort()).toEqual(["claude-fable-*", "openai/gpt-6.1-sol"].sort())
+
+    const view = resolveNativePluginConfig({ directory: project, env, manifest, profileContext })
+    expect([...view.exclude_models].sort()).toEqual(["claude-fable-*", "openai/gpt-6.1-sol", "grok-4.7"].sort())
   })
 
   test("a config without the key resolves exclude_models to an empty list", () => {

@@ -17,6 +17,8 @@ import { ulwLoopCommand } from "./ulw-loop.mjs"
 import { uninstallCommand } from "./uninstall.mjs"
 import { versionCommand } from "./version.mjs"
 import { worktreeSweepCommand } from "./worktree-sweep.mjs"
+import { readLiveAgentOverridesSource } from "../../opencode/rigel-v2-native-config.mjs"
+import { resolveProfileContext } from "../../opencode/rigel-v2-native-profile.mjs"
 
 const created = []
 function tempDir(prefix) {
@@ -115,6 +117,62 @@ describe("#given the doctor command", () => {
     const explore = payload.agents.find((entry) => entry.name === "explore")
     expect(explore.status).toBe("resolved")
     expect(explore.model).toBe("anthropic/claude-opus-5-5")
+  })
+
+  test("#when --models runs with a profiled manifest and no OMO_PROFILE #then profile-only exclude_models and categories match runtime and fully excluded chains are blocked", async () => {
+    const home = tempDir("rigel-doctor-profile-home-")
+    const config = join(tempDir("rigel-doctor-profile-cfg-"), "opencode.json")
+    writeFileSync(config, JSON.stringify({ plugin: ["/opt/rigel/rigel-v2-native"] }, null, 2))
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(join(home, ".omo", "omo.jsonc"), JSON.stringify({
+      profiles: {
+        gabo: {
+          exclude_models: ["gpt-5.6-terra"],
+          categories: {
+            quick: { model: "openai/gpt-5.6-terra", fallback_models: ["anthropic/claude-opus-5-5"] },
+            "blocked-lane": { model: "openai/gpt-5.6-terra" },
+          },
+          "[opencode]": {
+            agents: {
+              explore: { model: "openai/gpt-5.6-terra" },
+              librarian: { model: "openai/gpt-5.6-terra", fallback_models: ["anthropic/claude-opus-5-5"] },
+            },
+          },
+        },
+      },
+    }, null, 2))
+    mkdirSync(join(home, ".cache", "opencode"), { recursive: true })
+    writeFileSync(join(home, ".cache", "opencode", "models.json"), JSON.stringify([
+      { providerID: "openai", id: "gpt-5.6-terra", enabled: true },
+      { providerID: "anthropic", id: "claude-opus-5-5", enabled: true },
+    ]))
+    const env = { RIGEL_V2_CONFIG: config, XDG_CACHE_HOME: join(home, ".cache") }
+    const manifest = { metadata: { profile: "gabo" } }
+    const healthy = () => ({ status: 0, stdout: "2.0.22\n", stderr: "" })
+    const io = captureIo({ home, env, manifest, spawn: healthy })
+    expect(await doctorCommand.run(["--models"], io)).toBe(0)
+    expect(io.text()).toContain("exclude_models: gpt-5.6-terra")
+    expect(io.text()).toContain('configured agent chain is fully excluded by exclude_models "gpt-5.6-terra"')
+    const jsonIo = captureIo({ home, env, manifest, spawn: healthy })
+    expect(await doctorCommand.run(["--models", "--json"], jsonIo)).toBe(0)
+    const payload = JSON.parse(jsonIo.text())
+    const profileContext = resolveProfileContext({ env, manifest })
+    const runtime = readLiveAgentOverridesSource({ home, env, manifest, profileContext })
+    expect(runtime.state).toBe("loaded")
+    expect(payload.exclude_models).toEqual(runtime.exclude_models)
+    expect(payload.exclude_models).toEqual(["gpt-5.6-terra"])
+    const quick = payload.categories.find((entry) => entry.name === "quick")
+    expect(quick.status).toBe("resolved")
+    expect(quick.model).toBe("anthropic/claude-opus-5-5")
+    const blockedLane = payload.categories.find((entry) => entry.name === "blocked-lane")
+    expect(blockedLane.status).toBe("blocked")
+    expect(blockedLane.reason).toContain('exclude_models "gpt-5.6-terra"')
+    const blockedAgent = payload.agents.find((entry) => entry.name === "explore")
+    expect(blockedAgent.status).toBe("blocked")
+    expect(blockedAgent.reason).toContain('exclude_models "gpt-5.6-terra"')
+    const fallbackAgent = payload.agents.find((entry) => entry.name === "librarian")
+    expect(fallbackAgent.status).toBe("resolved")
+    expect(fallbackAgent.model).toBe("anthropic/claude-opus-5-5")
   })
 })
 
