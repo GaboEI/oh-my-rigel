@@ -924,6 +924,8 @@ Every agent, hook, skill, MCP, command, and tool is configurable via `disabled_*
 }
 ```
 
+To allow only selected skills instead, use `enabled_skills` at the same shared base: `{ "enabled_skills": ["frontend", "git-master"] }`. Declarations across the shared base, `[opencode]`, `profiles.<P>`, `profiles.<P>.[opencode]`, and project layers intersect (a project layer can only narrow, never widen), canonical aliases such as `git-master` -> `git` and `security-review` -> `security-research` are resolved before intersecting, and `disabled_skills` is applied afterwards so a deny always wins. `enabled_skills: []` imposes no restriction (a deliberate deviation from the upstream proposal), and the manifest's `skillPolicy` remains a ceiling that `enabled_skills` can narrow but never exceed.
+
 #### Environment variables
 
 | Variable | Effect |

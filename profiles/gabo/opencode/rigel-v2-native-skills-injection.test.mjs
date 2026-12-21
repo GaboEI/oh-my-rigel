@@ -59,12 +59,18 @@ function makeContext({ projectDir, home, prompts, tools, nativeSkills, mcpServer
   }
 }
 
+// Skill names in these runtime cases must sit inside the profile `skillPolicy`
+// ceiling, because setup now always enforces that ceiling on discovered skills.
+const ALLOWED_SKILL = "prompt-master"
+const ALLOWED_SKILL_SECOND = "debugging"
+const EXCLUDED_SKILL = "dev-browser"
+
 describe("#given a delegated child that requests skills", () => {
   test("#when the skill resolves #then the child prompt carries the real body, not a textual pointer", async () => {
     const home = makeRoot()
     const projectDir = makeRoot()
-    writeSkill(projectDir, ".agents/skills/injected-skill", "injected-skill", {
-      frontmatter: "name: injected-skill\ndescription: Injected body",
+    writeSkill(projectDir, `.agents/skills/${ALLOWED_SKILL}`, ALLOWED_SKILL, {
+      frontmatter: `name: ${ALLOWED_SKILL}\ndescription: Injected body`,
       body: "REAL_SKILL_BODY_MARKER",
     })
     const prompts = []
@@ -76,9 +82,9 @@ describe("#given a delegated child that requests skills", () => {
     expect(task).toBeDefined()
     expect(tools.some((definition) => definition.name === "skill_mcp")).toBe(true)
 
-    await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: ["injected-skill"], run_in_background: true }, { sessionID: "ses_parent" })
+    await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: [ALLOWED_SKILL], run_in_background: true }, { sessionID: "ses_parent" })
     const childPrompt = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Read only."))
-    expect(childPrompt.text).toContain("<skill name=\"injected-skill\">")
+    expect(childPrompt.text).toContain(`<skill name="${ALLOWED_SKILL}">`)
     expect(childPrompt.text).toContain("REAL_SKILL_BODY_MARKER")
     expect(childPrompt.text).not.toContain("<rigel-requested-skills>")
     await dispose()
@@ -91,7 +97,7 @@ describe("#given a delegated child that requests skills", () => {
     const tools = []
     const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: [] })
     // A discovered skill is required for the runtime to expose rigel_task with a non-empty registry; add one unrelated skill.
-    writeSkill(projectDir, ".agents/skills/present", "present", { frontmatter: "name: present\ndescription: Present", body: "PRESENT_BODY" })
+    writeSkill(projectDir, `.agents/skills/${ALLOWED_SKILL}`, ALLOWED_SKILL, { frontmatter: `name: ${ALLOWED_SKILL}\ndescription: Present`, body: "PRESENT_BODY" })
     const dispose = await plugin.setup(context)
     const task = tools.find((definition) => definition.name === "rigel_task")
     await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: ["ghost"], run_in_background: true }, { sessionID: "ses_parent" })
@@ -103,8 +109,9 @@ describe("#given a delegated child that requests skills", () => {
   test("#when a skill is restricted to another agent #then its body is withheld and the fallback names it", async () => {
     const home = makeRoot()
     const projectDir = makeRoot()
-    writeSkill(projectDir, ".agents/skills/oracle-only", "oracle-only", {
-      frontmatter: "name: oracle-only\ndescription: Oracle only\nagent: oracle",
+    const restrictedName = "review-work"
+    writeSkill(projectDir, `.agents/skills/${restrictedName}`, restrictedName, {
+      frontmatter: `name: ${restrictedName}\ndescription: Oracle only\nagent: oracle`,
       body: "ORACLE_SECRET_BODY",
     })
     const prompts = []
@@ -112,10 +119,10 @@ describe("#given a delegated child that requests skills", () => {
     const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: [] })
     const dispose = await plugin.setup(context)
     const task = tools.find((definition) => definition.name === "rigel_task")
-    await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: ["oracle-only"], run_in_background: true }, { sessionID: "ses_parent" })
+    await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: [restrictedName], run_in_background: true }, { sessionID: "ses_parent" })
     const childPrompt = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Read only."))
     expect(childPrompt.text).not.toContain("ORACLE_SECRET_BODY")
-    expect(childPrompt.text).toContain("oracle-only")
+    expect(childPrompt.text).toContain(restrictedName)
     await dispose()
   })
 })
@@ -148,9 +155,9 @@ async function withLiveOmoConfig(config, run) {
   }
 }
 
-function writeEmbeddedMcpSkills(projectDir, disabledName) {
-  writeSkill(projectDir, ".agents/skills/alpha", "alpha", {
-    frontmatter: "name: alpha\ndescription: Alpha\nmcp:\n  alpha-api:\n    type: http\n    url: https://alpha.example.com/mcp",
+function writeEmbeddedMcpSkills(projectDir, disabledName = ALLOWED_SKILL_SECOND) {
+  writeSkill(projectDir, `.agents/skills/${ALLOWED_SKILL}`, ALLOWED_SKILL, {
+    frontmatter: `name: ${ALLOWED_SKILL}\ndescription: Alpha\nmcp:\n  ${ALLOWED_SKILL}-api:\n    type: http\n    url: https://alpha.example.com/mcp`,
     body: "ALPHA_BODY",
   })
   writeSkill(projectDir, `.agents/skills/${disabledName}`, disabledName, {
@@ -161,19 +168,19 @@ function writeEmbeddedMcpSkills(projectDir, disabledName) {
 
 describe("#given a live omo.jsonc that disables a discovered skill", () => {
   test("#when the runtime sets up #then the skill and its embedded MCP server never register", async () => {
-    await withLiveOmoConfig({ "[opencode]": { disabled_skills: ["beta"] } }, async ({ home, projectDir }) => {
-      writeEmbeddedMcpSkills(projectDir, "beta")
+    await withLiveOmoConfig({ "[opencode]": { disabled_skills: [ALLOWED_SKILL_SECOND] } }, async ({ home, projectDir }) => {
+      writeEmbeddedMcpSkills(projectDir)
       const native = []
       const mcpServers = []
       const context = makeContext({ projectDir, home, prompts: [], tools: [], nativeSkills: native, mcpServers })
       const dispose = await plugin.setup(context)
       try {
-        // the live deny is the only reason beta can be missing: the install-time
-        // manifest baked an empty list
-        expect(native.map((info) => info.name)).toEqual(["alpha"])
+        // the live deny is the only reason the second skill can be missing: the
+        // install-time manifest baked an empty list
+        expect(native.map((info) => info.name)).toEqual([ALLOWED_SKILL])
         // an embedded `mcp:` block is a side effect of registration, so it must
         // follow the same list instead of leaking a server for a disabled skill
-        expect(mcpServers).toEqual(["alpha-api"])
+        expect(mcpServers).toEqual([`${ALLOWED_SKILL}-api`])
       } finally {
         await dispose()
       }
@@ -181,27 +188,27 @@ describe("#given a live omo.jsonc that disables a discovered skill", () => {
   })
 
   test("#when a delegated child requests the disabled skill #then its body is withheld and the fallback names it", async () => {
-    await withLiveOmoConfig({ "[opencode]": { disabled_skills: ["beta"] } }, async ({ home, projectDir }) => {
-      writeEmbeddedMcpSkills(projectDir, "beta")
+    await withLiveOmoConfig({ "[opencode]": { disabled_skills: [ALLOWED_SKILL_SECOND] } }, async ({ home, projectDir }) => {
+      writeEmbeddedMcpSkills(projectDir)
       const prompts = []
       const tools = []
       const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: [] })
       const dispose = await plugin.setup(context)
       try {
         const task = tools.find((definition) => definition.name === "rigel_task")
-        await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: ["beta"], run_in_background: true }, { sessionID: "ses_parent" })
+        await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: [ALLOWED_SKILL_SECOND], run_in_background: true }, { sessionID: "ses_parent" })
         const childPrompt = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Read only."))
         expect(childPrompt.text).not.toContain("LIVE_DISABLED_SECRET_BODY")
         // the fallback sentinel names the withheld skill, and it stays a sentinel:
         // no `<skill>` block is fabricated for a skill the live list denies
         const fallback = childPrompt.text.match(/<rigel-requested-skills>([\s\S]*?)<\/rigel-requested-skills>/)
         expect(fallback).not.toBeNull()
-        expect(fallback[1]).toContain("beta")
-        expect(fallback[1]).not.toContain("alpha")
-        expect(childPrompt.text).not.toContain('<skill name="beta">')
+        expect(fallback[1]).toContain(ALLOWED_SKILL_SECOND)
+        expect(fallback[1]).not.toContain(ALLOWED_SKILL)
+        expect(childPrompt.text).not.toContain(`<skill name="${ALLOWED_SKILL_SECOND}">`)
         // a name the live list does not carry still injects, so the deny is not a
         // blanket injection failure
-        await task.execute({ subagent_type: "explore", prompt: "Alpha only.", load_skills: ["alpha"], run_in_background: true }, { sessionID: "ses_parent" })
+        await task.execute({ subagent_type: "explore", prompt: "Alpha only.", load_skills: [ALLOWED_SKILL], run_in_background: true }, { sessionID: "ses_parent" })
         const allowedPrompt = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Alpha only."))
         expect(allowedPrompt.text).toContain("ALPHA_BODY")
       } finally {
@@ -214,7 +221,7 @@ describe("#given a live omo.jsonc that disables a discovered skill", () => {
 describe("#given a live omo.jsonc with no disabled_skills declaration", () => {
   test("#when the runtime sets up #then registration, embedded MCPs and injection are unchanged", async () => {
     await withLiveOmoConfig({ "[opencode]": { hashline_edit: false } }, async ({ home, projectDir }) => {
-      writeEmbeddedMcpSkills(projectDir, "beta")
+      writeEmbeddedMcpSkills(projectDir)
       const native = []
       const mcpServers = []
       const prompts = []
@@ -222,10 +229,10 @@ describe("#given a live omo.jsonc with no disabled_skills declaration", () => {
       const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: native, mcpServers })
       const dispose = await plugin.setup(context)
       try {
-        expect(native.map((info) => info.name).sort()).toEqual(["alpha", "beta"])
-        expect(mcpServers.sort()).toEqual(["alpha-api", "beta-api"])
+        expect(native.map((info) => info.name).sort()).toEqual([ALLOWED_SKILL, ALLOWED_SKILL_SECOND].sort())
+        expect(mcpServers.sort()).toEqual([`${ALLOWED_SKILL}-api`, `${ALLOWED_SKILL_SECOND}-api`].sort())
         const task = tools.find((definition) => definition.name === "rigel_task")
-        await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: ["beta"], run_in_background: true }, { sessionID: "ses_parent" })
+        await task.execute({ subagent_type: "explore", prompt: "Read only.", load_skills: [ALLOWED_SKILL_SECOND], run_in_background: true }, { sessionID: "ses_parent" })
         const childPrompt = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Read only."))
         expect(childPrompt.text).toContain("LIVE_DISABLED_SECRET_BODY")
       } finally {
@@ -270,9 +277,10 @@ rl.on("line", (line) => {
 }
 
 function writeEnvProbeSkill(projectDir, serverPath) {
-  const dir = path.join(projectDir, ".agents", "skills", "env-probe")
-  writeSkill(projectDir, ".agents/skills/env-probe", "env-probe", {
-    frontmatter: "name: env-probe\ndescription: Env probe",
+  const probeSkill = ALLOWED_SKILL_SECOND
+  const dir = path.join(projectDir, ".agents", "skills", probeSkill)
+  writeSkill(projectDir, `.agents/skills/${probeSkill}`, probeSkill, {
+    frontmatter: `name: ${probeSkill}\ndescription: Env probe`,
     body: "ENV_PROBE_BODY",
   })
   fs.writeFileSync(path.join(dir, "mcp.json"), `${JSON.stringify({
@@ -351,6 +359,85 @@ describe("#given a project skill symlink escaping the project root", () => {
       } finally {
         await dispose?.()
         errorSpy.mockRestore()
+      }
+    })
+  })
+})
+
+describe("#given a live omo.jsonc that enables only a subset of discovered skills", () => {
+  test("#when the runtime sets up #then non-listed and out-of-ceiling skills never register and cannot be injected", async () => {
+    await withLiveOmoConfig({ "[opencode]": { enabled_skills: [ALLOWED_SKILL, EXCLUDED_SKILL] } }, async ({ home, projectDir }) => {
+      writeEmbeddedMcpSkills(projectDir)
+      writeSkill(projectDir, `.agents/skills/${EXCLUDED_SKILL}`, EXCLUDED_SKILL, {
+        frontmatter: `name: ${EXCLUDED_SKILL}\ndescription: Excluded by skillPolicy`,
+        body: "EXCLUDED_BODY",
+      })
+      const native = []
+      const mcpServers = []
+      const prompts = []
+      const tools = []
+      const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: native, mcpServers })
+      const dispose = await plugin.setup(context)
+      try {
+        expect(native.map((info) => info.name)).toEqual([ALLOWED_SKILL])
+        expect(mcpServers).toEqual([`${ALLOWED_SKILL}-api`])
+        const task = tools.find((definition) => definition.name === "rigel_task")
+        await task.execute({ subagent_type: "explore", prompt: "Second only.", load_skills: [ALLOWED_SKILL_SECOND], run_in_background: true }, { sessionID: "ses_parent" })
+        const deniedSecond = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Second only."))
+        expect(deniedSecond.text).not.toContain("LIVE_DISABLED_SECRET_BODY")
+        expect(deniedSecond.text).toContain("<rigel-requested-skills>")
+        await task.execute({ subagent_type: "explore", prompt: "Excluded only.", load_skills: [EXCLUDED_SKILL], run_in_background: true }, { sessionID: "ses_parent" })
+        const deniedExcluded = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Excluded only."))
+        expect(deniedExcluded.text).not.toContain("EXCLUDED_BODY")
+        await task.execute({ subagent_type: "explore", prompt: "Alpha only.", load_skills: [ALLOWED_SKILL], run_in_background: true }, { sessionID: "ses_parent" })
+        const allowed = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Alpha only."))
+        expect(allowed.text).toContain("ALPHA_BODY")
+      } finally {
+        await dispose()
+      }
+    })
+  })
+
+  test("#when a skill is both enabled_skills-allow-listed and disabled_skills-denied #then the deny wins", async () => {
+    await withLiveOmoConfig({ "[opencode]": { enabled_skills: [ALLOWED_SKILL, ALLOWED_SKILL_SECOND], disabled_skills: [ALLOWED_SKILL_SECOND] } }, async ({ home, projectDir }) => {
+      writeEmbeddedMcpSkills(projectDir)
+      const native = []
+      const mcpServers = []
+      const prompts = []
+      const tools = []
+      const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: native, mcpServers })
+      const dispose = await plugin.setup(context)
+      try {
+        expect(native.map((info) => info.name)).toEqual([ALLOWED_SKILL])
+        expect(mcpServers).toEqual([`${ALLOWED_SKILL}-api`])
+        const task = tools.find((definition) => definition.name === "rigel_task")
+        await task.execute({ subagent_type: "explore", prompt: "Second only.", load_skills: [ALLOWED_SKILL_SECOND], run_in_background: true }, { sessionID: "ses_parent" })
+        const denied = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Second only."))
+        expect(denied.text).not.toContain("LIVE_DISABLED_SECRET_BODY")
+      } finally {
+        await dispose()
+      }
+    })
+  })
+
+  test("#when enabled_skills is an explicit empty list #then it imposes no restriction", async () => {
+    await withLiveOmoConfig({ "[opencode]": { enabled_skills: [] } }, async ({ home, projectDir }) => {
+      writeEmbeddedMcpSkills(projectDir)
+      const native = []
+      const mcpServers = []
+      const prompts = []
+      const tools = []
+      const context = makeContext({ projectDir, home, prompts, tools, nativeSkills: native, mcpServers })
+      const dispose = await plugin.setup(context)
+      try {
+        expect(native.map((info) => info.name).sort()).toEqual([ALLOWED_SKILL, ALLOWED_SKILL_SECOND].sort())
+        expect(mcpServers.sort()).toEqual([`${ALLOWED_SKILL}-api`, `${ALLOWED_SKILL_SECOND}-api`].sort())
+        const task = tools.find((definition) => definition.name === "rigel_task")
+        await task.execute({ subagent_type: "explore", prompt: "Second only.", load_skills: [ALLOWED_SKILL_SECOND], run_in_background: true }, { sessionID: "ses_parent" })
+        const allowed = prompts.find((entry) => typeof entry.text === "string" && entry.text.includes("Second only."))
+        expect(allowed.text).toContain("LIVE_DISABLED_SECRET_BODY")
+      } finally {
+        await dispose()
       }
     })
   })

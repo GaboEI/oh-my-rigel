@@ -35,6 +35,7 @@ export const REQUIRED_PLUGIN_ARTIFACTS: readonly string[] = [
   join("skills", "ulw-research", "SKILL.md"),
   join("skills", "visual-qa", "SKILL.md"),
   join("skills-conditional", "x-search", "SKILL.md"),
+  join("runtime", "skill-policy.json"),
   join("runtime", "agent-toolkit-sdk", "sdk.js"),
   join("runtime", "ast-grep-mcp", "cli.js"),
   join("runtime", "lsp-daemon", "dist", "cli.js"),

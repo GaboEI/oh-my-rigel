@@ -433,13 +433,16 @@ export const scenarios = [
       const project = tempDir("diff-entrypoint-skills-")
       const home = tempDir("diff-entrypoint-skills-home-")
       writeFile(path.join(project, "package.json"), "{}\n")
-      writeFile(path.join(project, ".opencode", "skills", "diff-entrypoint-body", "SKILL.md"), "---\nname: diff-entrypoint-body\ndescription: entrypoint test\n---\nENTRYPOINT-BODY-INJECTION\n")
-      return [{ name: "inject skill body", project, home, skillName: "diff-entrypoint-body", body: "ENTRYPOINT-BODY-INJECTION" }]
+      // The N41 skillPolicy ceiling only allows the seven manifest families, so
+      // the project skill uses a name inside that ceiling (`debugging`, an
+      // `omoAdopt` entry) while keeping the injected body marker.
+      writeFile(path.join(project, ".opencode", "skills", "debugging", "SKILL.md"), "---\nname: debugging\ndescription: entrypoint test\n---\nENTRYPOINT-BODY-INJECTION\n")
+      return [{ name: "inject skill body", project, home, skillName: "debugging", body: "ENTRYPOINT-BODY-INJECTION" }]
     })(),
     mutation: {
       target: "driveSkillBody",
       perturb: () => async () => ({ injected: false, childPrompt: "" }),
-      onDisk: { find: "const selected = selectSkillsForChild(skillRegistry.skills, [name])", replace: "const selected = { injected: [], missing: [name] }" },
+      onDisk: { find: "const selected = selectSkillsForChild(skillRegistry.skills, [name], { disabledSkills: disabledLists.skills, enabledSkills: effectiveEnabledSkills })", replace: "const selected = { injected: [], missing: [name] }" },
     },
   },
 ]

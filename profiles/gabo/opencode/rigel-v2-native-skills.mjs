@@ -19,6 +19,7 @@ import { execFileSync } from "node:child_process"
 import { availableCategoryNames } from "./rigel-v2-native-categories.mjs"
 import { resolveDelegationToolName } from "./rigel-v2-native-flow-guards.mjs"
 import { TEAM_MODE_CREATE_CALL } from "./rigel-v2-native-team-mode-command.mjs"
+import { resolveSkillAlias } from "./rigel-v2-native-skill-aliases.mjs"
 
 // Higher wins on the same skill name. Mirrors
 // `packages/skills-loader-core/src/features/opencode-skill-loader/merger/scope-priority.ts`.
@@ -725,16 +726,16 @@ export function findPartialSkillMatches(skills, requestedName) {
 export function collectDisabledSkillAliases(config = {}) {
   const disabled = new Set()
   for (const name of config.disabled_skills ?? []) {
-    if (typeof name === "string") disabled.add(name.toLowerCase())
+    if (typeof name === "string") disabled.add(resolveSkillAlias(name))
   }
   const skillsConfig = config.skills
   if (skillsConfig && typeof skillsConfig === "object" && !Array.isArray(skillsConfig)) {
     if (Array.isArray(skillsConfig.disable)) {
-      for (const name of skillsConfig.disable) if (typeof name === "string") disabled.add(name.toLowerCase())
+      for (const name of skillsConfig.disable) if (typeof name === "string") disabled.add(resolveSkillAlias(name))
     }
     for (const [name, entry] of Object.entries(skillsConfig)) {
       if (name === "sources" || name === "enable" || name === "disable") continue
-      if (entry === false || (entry && typeof entry === "object" && entry.disable === true)) disabled.add(name.toLowerCase())
+      if (entry === false || (entry && typeof entry === "object" && entry.disable === true)) disabled.add(resolveSkillAlias(name))
     }
   }
   return disabled
@@ -752,15 +753,34 @@ function toDisabledSkillSet(disabledSkills) {
     : Array.isArray(disabledSkills) ? disabledSkills : []
   const disabled = new Set()
   for (const name of source) {
-    if (typeof name === "string" && name.trim()) disabled.add(name.trim().toLowerCase())
+    if (typeof name === "string" && name.trim()) disabled.add(resolveSkillAlias(name))
   }
   return disabled
+}
+
+export function toEnabledSkillSet(enabledSkills) {
+  if (enabledSkills === undefined || enabledSkills === null) return undefined
+  const source = enabledSkills instanceof Set
+    ? [...enabledSkills]
+    : Array.isArray(enabledSkills) ? enabledSkills : []
+  const enabled = new Set()
+  for (const name of source) {
+    if (typeof name === "string" && name.trim()) enabled.add(resolveSkillAlias(name))
+  }
+  return enabled
 }
 
 export function isDisabledSkillAlias(skill, disabledSkills) {
   if (!disabledSkills || disabledSkills.size === 0) return false
   const name = skill?.name
-  return typeof name === "string" && disabledSkills.has(name.toLowerCase())
+  return typeof name === "string" && disabledSkills.has(resolveSkillAlias(name))
+}
+
+export function isSkillEnabled(skill, enabledSkills) {
+  const enabled = enabledSkills instanceof Set ? enabledSkills : toEnabledSkillSet(enabledSkills)
+  if (enabled === undefined) return true
+  const name = skill?.name
+  return typeof name === "string" && enabled.has(resolveSkillAlias(name))
 }
 
 export function isSkillAllowedForTargetAgent(skill, targetAgent) {
@@ -775,15 +795,16 @@ export function isSkillAllowedForTargetAgent(skill, targetAgent) {
 // merge). A name that is unknown, disabled, or restricted to another agent is
 // reported as `missing` rather than silently dropped, so the caller can still
 // emit the textual fallback notice.
-export function selectSkillsForChild(skills, requestedNames, { targetAgent, disabledSkills } = {}) {
+export function selectSkillsForChild(skills, requestedNames, { targetAgent, disabledSkills, enabledSkills } = {}) {
   const disabled = toDisabledSkillSet(disabledSkills)
+  const enabled = toEnabledSkillSet(enabledSkills)
   const injected = []
   const missing = []
   for (const raw of requestedNames ?? []) {
     const name = typeof raw === "string" ? raw.trim() : ""
     if (!name) continue
     const skill = matchSkillByName(skills, name)
-    if (!skill || isDisabledSkillAlias(skill, disabled) || !isSkillAllowedForTargetAgent(skill, targetAgent)) {
+    if (!skill || isDisabledSkillAlias(skill, disabled) || !isSkillEnabled(skill, enabled) || !isSkillAllowedForTargetAgent(skill, targetAgent)) {
       missing.push(name)
       continue
     }
@@ -838,14 +859,13 @@ function addNativeSkill(collection, skill) {
 // Host-registered names win over ours, matching OmO's "existing entry wins"
 // precedence. Returns the discovered list so delegation can inject real bodies
 // without re-reading the disk.
-export async function registerNativeSkills(context, { directory, home, env, runtimeEnv, disabledSkills, config, userCategories, onDiagnostic, diagnostics } = {}) {
+export async function registerNativeSkills(context, { directory, home, env, runtimeEnv, disabledSkills, enabledSkills, config, userCategories, onDiagnostic, diagnostics } = {}) {
   const target = directory ?? context?.location?.directory ?? process.cwd()
   const discovered = discoverSkills({ directory: target, home, env, runtimeEnv, config: config ?? context?.config, userCategories, onDiagnostic, diagnostics })
   const disabled = toDisabledSkillSet(disabledSkills)
-  const enabled = disabled.size > 0
-    ? discovered.filter((skill) => !isDisabledSkillAlias(skill, disabled))
-    : discovered
-  const skills = sortSkillsForListing(enabled)
+  const enabled = toEnabledSkillSet(enabledSkills)
+  const filtered = discovered.filter((skill) => !isDisabledSkillAlias(skill, disabled) && isSkillEnabled(skill, enabled))
+  const skills = sortSkillsForListing(filtered)
   const registered = []
   const skillDomain = context?.skill
   if (skillDomain && typeof skillDomain.transform === "function") {
@@ -898,18 +918,19 @@ export async function readRuntimeHostSkills(context, { contract } = {}) {
   return hostSkills
 }
 
-export function createRuntimeHostSkillSource({ context, baseSkills, disabledSkills, contract } = {}) {
+export function createRuntimeHostSkillSource({ context, baseSkills, disabledSkills, enabledSkills, contract } = {}) {
   const disabled = toDisabledSkillSet(disabledSkills)
+  const enabled = toEnabledSkillSet(enabledSkills)
   let inflight
   const resolve = async () => {
     try {
       const hostSkills = await readRuntimeHostSkills(context, { contract })
       if (!hostSkills || hostSkills.length === 0) return baseSkills
-      const seen = new Set(baseSkills.map((skill) => skill.name.toLowerCase()))
+      const seen = new Set(baseSkills.map((skill) => resolveSkillAlias(skill.name)))
       const merged = [...baseSkills]
       for (const skill of hostSkills) {
-        const key = skill.name.toLowerCase()
-        if (seen.has(key) || isDisabledSkillAlias(skill, disabled)) continue
+        const key = resolveSkillAlias(skill.name)
+        if (seen.has(key) || isDisabledSkillAlias(skill, disabled) || !isSkillEnabled(skill, enabled)) continue
         seen.add(key)
         merged.push(skill)
       }

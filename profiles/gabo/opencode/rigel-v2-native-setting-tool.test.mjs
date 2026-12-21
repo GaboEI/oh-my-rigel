@@ -260,6 +260,39 @@ describe("#given a union denylist declared in several placements", () => {
   })
 })
 
+describe("#given an intersection allow-list declared in several placements", () => {
+  test("#when user and project name the same skill through an alias #then the canonical name survives the intersection", async () => {
+    const space = layeredSandbox({
+      userText: `{ "[opencode]": { "enabled_skills": ["git"] } }`,
+      projectText: `{ "[opencode]": { "enabled_skills": ["git-master"] } }`,
+    })
+    const { payload } = await run(toolFor(space), { action: "get", key: "enabled_skills" })
+
+    expect(payload.ok).toBe(true)
+    expect(payload.current).toEqual({
+      found: true,
+      value: ["git"],
+      source: space.projectConfig,
+      sources: [
+        { path: space.userConfig, at: "[opencode].enabled_skills" },
+        { path: space.projectConfig, at: "[opencode].enabled_skills" },
+      ],
+      intersection: true,
+    })
+  })
+
+  test("#when the layers allow disjoint skills #then the restrictive empty list is reported coherently", async () => {
+    const space = layeredSandbox({
+      userText: `{ "[opencode]": { "enabled_skills": ["git"] } }`,
+      projectText: `{ "[opencode]": { "enabled_skills": ["frontend"] } }`,
+    })
+    const { payload } = await run(toolFor(space), { action: "get", key: "enabled_skills" })
+
+    expect(payload.ok).toBe(true)
+    expect(payload.current).toMatchObject({ found: true, value: [], intersection: true })
+  })
+})
+
 describe("#given the rigel_setting tool validate action", () => {
   test("#when a value matches the catalog metadata #then it validates and writes nothing on disk", async () => {
     const space = sandbox()

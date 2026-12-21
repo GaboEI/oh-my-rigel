@@ -26,6 +26,13 @@ export const OmoOpenCodeHarnessConfigSchema = z.record(z.string(), z.unknown())
  */
 export const OmoDisabledSkillsSchema = z.array(z.string())
 
+/**
+ * Canonical skill allow-list. Declarations intersect across layers (user, project,
+ * `[harness]`, profile), an empty list means no restriction, and `disabled_skills`
+ * is applied afterwards.
+ */
+const OmoEnabledSkillsSchema = z.array(z.string())
+
 export const OmoTypedHarnessConfigSchema = z.object({
   formatOnMutation: OmoFormatOnMutationLayerSchema.optional(),
   gateway: OmoGatewaySectionSchema.optional(),
@@ -41,6 +48,7 @@ export const OmoTypedHarnessConfigSchema = z.object({
   telemetry: OmoTelemetrySettingsLayerSchema.optional(),
   computer: OmoComputerSettingsLayerSchema.optional(),
   disabled_skills: OmoDisabledSkillsSchema.optional(),
+  enabled_skills: OmoEnabledSkillsSchema.optional(),
 }).strict()
 
 export const OmoConfigProfileSchema = z.object({
@@ -57,6 +65,7 @@ export const OmoConfigProfileSchema = z.object({
   telemetry: OmoTelemetrySettingsLayerSchema.optional(),
   computer: OmoComputerSettingsLayerSchema.optional(),
   disabled_skills: OmoDisabledSkillsSchema.optional(),
+  enabled_skills: OmoEnabledSkillsSchema.optional(),
   openclaw: OmoOpenclawConfigSchema.optional(),
   "[opencode]": OmoOpenCodeHarnessConfigSchema.optional(),
   "[native]": OmoTypedHarnessConfigSchema.optional(),
@@ -80,6 +89,7 @@ export const OmoConfigSchema = z.object({
   telemetry: OmoTelemetrySettingsSchema.optional(),
   computer: OmoComputerSettingsSchema.optional(),
   disabled_skills: OmoDisabledSkillsSchema.optional(),
+  enabled_skills: OmoEnabledSkillsSchema.optional(),
   openclaw: OmoOpenclawConfigSchema.optional(),
   "[opencode]": OmoOpenCodeHarnessConfigSchema.optional(),
   "[native]": OmoTypedHarnessConfigSchema.optional(),
@@ -106,6 +116,7 @@ export const OmoConfigLayerSchema = z.object({
   telemetry: OmoTelemetrySettingsLayerSchema.optional(),
   computer: OmoComputerSettingsLayerSchema.optional(),
   disabled_skills: OmoDisabledSkillsSchema.optional(),
+  enabled_skills: OmoEnabledSkillsSchema.optional(),
   openclaw: OmoOpenclawConfigSchema.optional(),
   "[opencode]": OmoOpenCodeHarnessConfigSchema.optional(),
   "[native]": OmoTypedHarnessConfigSchema.optional(),

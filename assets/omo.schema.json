@@ -2425,6 +2425,12 @@
         "type": "string"
       }
     },
+    "enabled_skills": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "openclaw": {
       "type": "object",
       "properties": {
@@ -2522,6 +2528,12 @@
           }
         },
         "disabled_skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled_skills": {
           "type": "array",
           "items": {
             "type": "string"
@@ -14613,6 +14625,12 @@
           "items": {
             "type": "string"
           }
+        },
+        "enabled_skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -16724,6 +16742,12 @@
           "description": "Experimental computer use in OmO Native: screenshots, windows, accessibility trees and native mouse and keyboard input. Every key is optional; defaults depend on the host."
         },
         "disabled_skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled_skills": {
           "type": "array",
           "items": {
             "type": "string"
@@ -18843,6 +18867,12 @@
           "items": {
             "type": "string"
           }
+        },
+        "enabled_skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -20957,6 +20987,12 @@
               "type": "string"
             }
           },
+          "enabled_skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "openclaw": {
             "type": "object",
             "properties": {
@@ -21054,6 +21090,12 @@
                 }
               },
               "disabled_skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "enabled_skills": {
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -33145,6 +33187,12 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "enabled_skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "additionalProperties": false
@@ -35260,6 +35308,12 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "enabled_skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "additionalProperties": false
@@ -37371,6 +37425,12 @@
                 "description": "Experimental computer use in OmO Native: screenshots, windows, accessibility trees and native mouse and keyboard input. Every key is optional; defaults depend on the host."
               },
               "disabled_skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "enabled_skills": {
                 "type": "array",
                 "items": {
                   "type": "string"

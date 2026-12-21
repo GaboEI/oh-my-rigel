@@ -43,7 +43,7 @@ interface CommandContext extends ComputerHostContext {
 
 export interface ComputerUseComponentOptions {
   readonly platform?: string
-  /** Environment for reading `disabled_skills`; defaults to `process.env`. */
+  /** Environment for reading `disabled_skills` and `enabled_skills`; defaults to `process.env`. */
   readonly env?: Record<string, string | undefined>
   /** Starts the engine child; `enginePath` is `computer.engine_path` (`undefined`: the located binary). */
   readonly engineChild?: (enginePath: string | undefined) => ChildFactory

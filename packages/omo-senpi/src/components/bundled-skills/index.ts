@@ -2,8 +2,10 @@ import { existsSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { resolveSkillAlias } from "@oh-my-opencode/skills-loader-core"
+
 import type { ComponentContext, OmoSenpiComponent, SenpiExtensionAPI } from "../../extension/types"
-import { readDisabledSkills, readDiscoverCwd } from "./contributed-skill"
+import { readDiscoverCwd, readSkillPolicy } from "./contributed-skill"
 
 export const BUNDLED_SKILLS_COMPONENT_NAME = "bundled-skills"
 
@@ -14,7 +16,9 @@ export interface BundledSkillsComponentOptions {
 }
 
 /**
- * Contributes the plugin's bundled skills through `resources_discover`, minus `disabled_skills`.
+ * Contributes the plugin's bundled skills through `resources_discover`, minus `disabled_skills`
+ * and outside the effective `enabled_skills` allow-list (the profile `skillPolicy` ceiling,
+ * narrowed by any configured allow-list).
  *
  * The plugin manifest deliberately declares no `pi.skills`: the launcher always loads the plugin
  * with `--extension <plugin>`, and senpi applies no user-level filter to a command-line package's
@@ -25,7 +29,7 @@ export interface BundledSkillsComponentOptions {
  *
  * The plugin is a system package, so paths inside its root keep the `system` scope senpi assigns
  * to the manifest entries this replaces. Config is re-read on every discover pass, so `/reload`
- * picks up an edited denylist.
+ * picks up an edited denylist or allow-list.
  */
 export function createBundledSkillsComponent(options: BundledSkillsComponentOptions = {}): OmoSenpiComponent {
   return {
@@ -34,22 +38,25 @@ export function createBundledSkillsComponent(options: BundledSkillsComponentOpti
       pi.on("resources_discover", (payload: unknown) => {
         const skillsDir = options.skillsDir ?? resolveBundledSkillsDir()
         if (skillsDir === undefined) return undefined
-        const disabled = readDisabledSkills(readDiscoverCwd(payload) ?? pi.cwd ?? process.cwd(), options.env ?? process.env)
+        const cwd = readDiscoverCwd(payload) ?? pi.cwd ?? process.cwd()
+        const env = options.env ?? process.env
+        const policy = readSkillPolicy(cwd, env)
         const skillPaths: string[] = []
         const hidden: string[] = []
         for (const name of readdirSync(skillsDir).sort()) {
           const skillFile = join(skillsDir, name, "SKILL.md")
           if (!existsSync(skillFile)) continue
-          if (disabled.has(name)) {
+          const canonicalName = resolveSkillAlias(name)
+          if (policy.disabled.has(canonicalName) || !policy.allowed.has(canonicalName)) {
             hidden.push(name)
             continue
           }
           skillPaths.push(skillFile)
         }
         if (hidden.length > 0) {
-          ctx.logger.debug?.("bundled skills hidden by disabled_skills", { component: BUNDLED_SKILLS_COMPONENT_NAME, hidden })
+          ctx.logger.debug?.("bundled skills hidden by skill policy", { component: BUNDLED_SKILLS_COMPONENT_NAME, hidden })
         }
-        return { skillPaths }
+        return { skillPaths, skillAllowList: [...policy.allowed] }
       })
     },
   }

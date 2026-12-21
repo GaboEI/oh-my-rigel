@@ -29,11 +29,13 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs"
 import { userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { quarantineNativeGates } from "./rigel-v2-native-goal-quarantine.mjs"
 import { projectOpenclawEndpointIdentities } from "./rigel-v2-native-openclaw-identity.mjs"
 import { normalizeOpenclawConfig } from "./rigel-v2-native-openclaw-core.mjs"
 import { resolveManifestProfileName, resolveProfileContext, resolveProfileName } from "./rigel-v2-native-profile.mjs"
+import { resolveSkillAlias } from "./rigel-v2-native-skill-aliases.mjs"
 
 export { resolveManifestProfileName, resolveProfileName }
 
@@ -70,7 +72,7 @@ export const NATIVE_DEFAULT_MODE_DEFAULTS = Object.freeze({
 const LAYER_KEYS = new Set([
   "formatOnMutation", "gateway", "$schema", "categories", "agents", "git_master", "disabled_mcps", "mcp_env_allowlist",
   "task", "teams", "models", "model_profiles", "model_profile", "memory",
-  "telemetry", "computer", "disabled_skills", "exclude_models", "models_distribution", "openclaw", "[opencode]", "[native]", "[senpi]",
+  "telemetry", "computer", "disabled_skills", "enabled_skills", "exclude_models", "models_distribution", "openclaw", "[opencode]", "[native]", "[senpi]",
   "[codex]", "[omo]", "profiles", "_migrations", "legacy_migrations",
 ])
 // Block keys of OmoConfigLayerSchema / OmoConfigProfileSchema.
@@ -78,17 +80,17 @@ const HARNESS_BLOCK_KEYS = new Set(["[opencode]", "[native]", "[senpi]", "[codex
 // Keys omo-config-chain.ts deliberately drops from the plugin base view.
 const NON_PLUGIN_FIELDS = new Set(["legacy_migrations", "models", "task", "teams"])
 // Known keys of OmoConfigProfileSchema, reduced to the ones this resolver reads.
-const PROFILE_KEYS = new Set(["categories", "disabled_skills", "exclude_models", "openclaw", "[opencode]", "[native]", "[senpi]", "[codex]"])
+const PROFILE_KEYS = new Set(["categories", "disabled_skills", "enabled_skills", "exclude_models", "openclaw", "[opencode]", "[native]", "[senpi]", "[codex]"])
 
 const TARGET_KEYS = new Set([
   "monitor", "goal", "experimental", "team_mode", "skills", "disabled_tools", "disabled_agents", "disabled_mcps",
-  "disabled_skills", "exclude_models", "models_distribution", "disabled_commands", "disabled_hooks", "categories", "agents", "ralph_loop", "hashline_edit", "openclaw",
+  "disabled_skills", "enabled_skills", "exclude_models", "models_distribution", "disabled_commands", "disabled_hooks", "categories", "agents", "ralph_loop", "hashline_edit", "openclaw",
   "default_mode",
 ])
 
 const MAX_PROJECT_CONFIG_DIRECTORY_DEPTH = 256
 
-const STRING_ARRAY_KEYS = new Set(["disabled_tools", "disabled_agents", "disabled_skills", "exclude_models", "disabled_hooks", "disabled_mcps", "disabled_commands", "mcp_env_allowlist"])
+const STRING_ARRAY_KEYS = new Set(["disabled_tools", "disabled_agents", "disabled_skills", "enabled_skills", "exclude_models", "disabled_hooks", "disabled_mcps", "disabled_commands", "mcp_env_allowlist"])
 
 // --- Explicit declaration tracking (presence contract) ---
 // A resolved view cannot answer "did a layer write this key?": the validated
@@ -160,6 +162,7 @@ const DECLARATION_ROOT_KINDS = Object.freeze({
   disabled_tools: "union",
   disabled_agents: "union",
   disabled_skills: "union",
+  enabled_skills: "intersection",
   disabled_hooks: "union",
   disabled_mcps: "union",
   disabled_commands: "union",
@@ -312,6 +315,48 @@ function deepMerge(base, override) {
 /** Port of mergeUniqueStrings: first-seen order, deduped. */
 function mergeUniqueStrings(base, override) {
   return [...new Set([...(base ?? []), ...(override ?? [])])]
+}
+
+/**
+ * Canonicalize one layer's `enabled_skills` declaration BEFORE the fold, so
+ * `git-master` (user) and `git` (project) intersect as the same skill.
+ */
+function canonicalizeEnabledSkillList(entries) {
+  if (!Array.isArray(entries)) return []
+  const result = []
+  const seen = new Set()
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue
+    const canonical = resolveSkillAlias(entry)
+    if (canonical.length === 0 || seen.has(canonical)) continue
+    seen.add(canonical)
+    result.push(canonical)
+  }
+  return result
+}
+
+/**
+ * Fold one `enabled_skills` layer into the accumulated allow-list.
+ *
+ * Absence and a layer's `[]` are IDENTITY (no restriction): `[]` means "this
+ * layer names no allow-list". Non-empty canonical lists INTERSECT, so a nearer
+ * layer can only narrow a restriction, never widen it. An intersection of two
+ * non-empty lists that yields `[]` is a RESTRICTIVE empty list, not identity:
+ * it is preserved so a later placement cannot resurrect a skill. Callers keep
+ * that distinction by only ever storing `[]` after an intersection, never the
+ * identity case.
+ */
+function mergeIntersectCanonicalStrings(base, override) {
+  const baseList = Array.isArray(base) ? canonicalizeEnabledSkillList(base) : undefined
+  const overrideList = Array.isArray(override) ? canonicalizeEnabledSkillList(override) : undefined
+  if (baseList === undefined) {
+    if (overrideList === undefined || overrideList.length === 0) return undefined
+    return overrideList
+  }
+  if (baseList.length === 0) return []
+  if (overrideList === undefined || overrideList.length === 0) return baseList
+  const overrideSet = new Set(overrideList)
+  return baseList.filter((name) => overrideSet.has(name))
 }
 
 function removeTrailingCommas(text) {
@@ -875,7 +920,10 @@ function parseConfigView(view, diagnostics) {
       if (value === "sequential" || value === "round_robin") parsed.models_distribution = value
       else warn(diagnostics, `config: ${view.path}: models_distribution ignored (invalid value)`, "models_distribution")
     } else if (STRING_ARRAY_KEYS.has(key)) {
-      if (Array.isArray(value)) parsed[key] = value.filter((entry) => typeof entry === "string")
+      if (key === "enabled_skills") {
+        if (Array.isArray(value)) parsed.enabled_skills = canonicalizeEnabledSkillList(value)
+        else warn(diagnostics, `config: ${view.path}: enabled_skills ignored (invalid value)`, "enabled_skills")
+      } else if (Array.isArray(value)) parsed[key] = value.filter((entry) => typeof entry === "string")
       else warn(diagnostics, `config: ${view.path}: ${key} ignored (invalid value)`, key)
     } else if (key === "categories") {
       const section = validateCategories(value, view.path, diagnostics)
@@ -910,6 +958,7 @@ function mergeConfigViews(base, override) {
     disabled_tools: mergeUniqueStrings(base.disabled_tools, override.disabled_tools),
     disabled_agents: mergeUniqueStrings(base.disabled_agents, override.disabled_agents),
     disabled_skills: mergeUniqueStrings(base.disabled_skills, override.disabled_skills),
+    enabled_skills: mergeIntersectCanonicalStrings(base.enabled_skills, override.enabled_skills),
     exclude_models: mergeUniqueStrings(base.exclude_models, override.exclude_models),
     disabled_hooks: mergeUniqueStrings(base.disabled_hooks, override.disabled_hooks),
     disabled_commands: mergeUniqueStrings(base.disabled_commands, override.disabled_commands),
@@ -1068,9 +1117,9 @@ function validateLayer(raw, source, diagnostics) {
       if (categories !== undefined) layer.categories = canonicalizeCategoriesRecord(categories)
       continue
     }
-    if (key === "disabled_skills") {
-      if (Array.isArray(value)) layer.disabled_skills = value.filter((entry) => typeof entry === "string")
-      else warn(diagnostics, `config: ${source.path}: disabled_skills ignored (invalid value)`, "disabled_skills")
+    if (key === "disabled_skills" || key === "enabled_skills") {
+      if (Array.isArray(value)) layer[key] = value.filter((entry) => typeof entry === "string")
+      else warn(diagnostics, `config: ${source.path}: ${key} ignored (invalid value)`, key)
       continue
     }
     if (key === "profiles") {
@@ -1443,6 +1492,9 @@ function buildResolvedConfigView(collected, directory) {
     config = mergeConfigViews(config, parsed)
   }
   config = migrateRalphLoop(config)
+  if (Array.isArray(config.enabled_skills) && config.enabled_skills.length === 0) {
+    diagnostics.push("config: enabled_skills is empty after intersecting every declared layer; the empty restriction stays in effect and a later layer cannot re-enable a skill")
+  }
 
   // Parity with the real OmO loader: when a key is absent from every layer the
   // loader leaves it `undefined`; it does NOT materialize schema defaults into
@@ -1490,6 +1542,11 @@ function buildResolvedConfigView(collected, directory) {
       // names out. Carried so the native command surface honors the same switch.
       commands: config.disabled_commands ?? [],
     },
+    // Cross-layer allow-list, intersected across every placement after each
+    // layer's names were canonicalized. Undefined when no layer restricted it
+    // (absent or declared `[]`); an empty array is a restrictive intersection
+    // that narrowed to nothing. `resolveNativeEnabledSkills` is the reader.
+    enabled_skills: config.enabled_skills,
     disabled_mcps: config.disabled_mcps ?? [],
     // User-layer only (V1 parity): never merged from project layers.
     mcp_env_allowlist: userMcpEnvAllowlist,
@@ -1538,6 +1595,7 @@ function buildResolvedConfigView(collected, directory) {
  *   goal: { enabled: boolean, auto_start: boolean, default_max_iterations: number },
  *   experimental: { task_system: boolean },
  *   disabled: { tools: string[], agents: string[], skills: string[] },
+ *   enabled_skills: string[] | undefined,
  *   default_mode: { ultrawork: boolean, goal: boolean } | undefined,
  *   disabled_mcps: string[],
  *   mcp_env_allowlist: string[],
@@ -2572,6 +2630,167 @@ export function resolveNativeDisabledLists({ manifest, ...options } = {}) {
     }
   }
   return { lists: deepFreeze(lists), live: deepFreeze(live), diagnostics, ...profileField }
+}
+
+// --- Native V2 enabled-skills allow-list (N41) ---
+// `enabled_skills` is the OPPOSITE direction from a denylist: a configuration
+// that cannot be confirmed must not restrict anything (absence, a refused
+// value, `[]` and an unreadable chain are all "no configured restriction"),
+// while the profile skillPolicy remains an unconditional CEILING. The two
+// levels stay separate on purpose: `configuredAllowlist` answers "did the user
+// restrict skills?", `effectiveAllowlist` answers "what may actually load?" and
+// is always the configured list intersected with the seven allowed
+// `skillPolicy` families. No consumer may use `configuredAllowlist` alone.
+
+/** The `skillPolicy` families that form the ceiling, in stable order. */
+const SKILL_POLICY_CEILING_FAMILIES = Object.freeze([
+  "bundled",
+  "gaboCore",
+  "gaboAvailable",
+  "omoAdopt",
+  "omoAdapt",
+  "omoProgressive",
+  "projectAligned",
+])
+
+/** The `skillPolicy` families explicitly excluded from the ceiling. */
+const SKILL_POLICY_EXCLUDED_FAMILIES = Object.freeze(["omoDisabled", "projectLocalExcluded"])
+
+/** Candidate locations of `profiles/gabo/integration-manifest.json`. */
+function skillPolicyCandidatePaths(manifest) {
+  const candidates = []
+  const repoRoot = manifest?.metadata?.global?.repoRoot
+  if (typeof repoRoot === "string" && repoRoot.length > 0) {
+    candidates.push(join(repoRoot, "profiles", "gabo", "integration-manifest.json"))
+  }
+  candidates.push(fileURLToPath(new URL("../integration-manifest.json", import.meta.url)))
+  return [...new Set(candidates)]
+}
+
+/**
+ * Read the profile ceiling from `profiles/gabo/integration-manifest.json`,
+ * applying the shared alias table to every policy name. An unreadable policy
+ * fails closed to an empty ceiling (no skill may load), unlike a failed
+ * `enabled_skills` read which merely drops the configured restriction.
+ */
+function readSkillPolicyCeiling({ manifest, fileSystem }) {
+  const reader = fileSystem ?? DEFAULT_READ_FILE_SYSTEM
+  const diagnostics = []
+  let document
+  for (const candidate of skillPolicyCandidatePaths(manifest)) {
+    try {
+      if (!reader.existsSync(candidate)) continue
+      document = JSON.parse(reader.readFileSync(candidate, "utf-8"))
+      break
+    } catch (error) {
+      diagnostics.push(`Native V2 enabled skills: could not read skillPolicy from ${candidate} (${readFailureReason(error)}); the effective allow-list is empty (fail-closed)`)
+      return { ceiling: [], diagnostics }
+    }
+  }
+  if (document === undefined) {
+    diagnostics.push("Native V2 enabled skills: could not locate profiles/gabo/integration-manifest.json; the effective allow-list is empty (fail-closed)")
+    return { ceiling: [], diagnostics }
+  }
+  if (!isPlainRecord(document?.skillPolicy)) {
+    diagnostics.push("Native V2 enabled skills: profiles/gabo/integration-manifest.json has no skillPolicy object; the effective allow-list is empty (fail-closed)")
+    return { ceiling: [], diagnostics }
+  }
+  const policy = document.skillPolicy
+  const names = new Set()
+  for (const family of SKILL_POLICY_CEILING_FAMILIES) {
+    const list = policy[family]
+    if (!Array.isArray(list)) continue
+    for (const entry of list) {
+      if (typeof entry !== "string") continue
+      const canonical = resolveSkillAlias(entry)
+      if (canonical.length > 0) names.add(canonical)
+    }
+  }
+  for (const family of SKILL_POLICY_EXCLUDED_FAMILIES) {
+    const list = policy[family]
+    if (!Array.isArray(list)) continue
+    for (const entry of list) {
+      if (typeof entry === "string") names.delete(resolveSkillAlias(entry))
+    }
+  }
+  return { ceiling: [...names], diagnostics }
+}
+
+/** Finish both allow-list levels from the configured restriction and ceiling. */
+function buildEnabledSkillsResolution({ configuredAllowlist, ceiling, diagnostics, profileField = {} }) {
+  const ceilingSet = new Set(ceiling)
+  const effectiveAllowlist = configuredAllowlist === undefined
+    ? [...ceiling]
+    : configuredAllowlist.filter((name) => ceilingSet.has(name))
+  if (configuredAllowlist !== undefined && configuredAllowlist.length > 0 && effectiveAllowlist.length === 0) {
+    diagnostics.push(`Native V2 enabled skills: enabled_skills [${configuredAllowlist.join(", ")}] intersects skillPolicy in no skill; the effective allow-list is empty`)
+  }
+  const restricted = configuredAllowlist !== undefined || effectiveAllowlist.length === 0
+  return { configuredAllowlist, effectiveAllowlist, diagnostics, restricted, ...profileField }
+}
+
+/**
+ * Resolve `enabled_skills` as two separate levels plus the profile ceiling.
+ *
+ * `configuredAllowlist` is `undefined` when the key is absent, declared `[]`,
+ * refused by the parser, or the chain could not be read: none of those is a
+ * configured restriction. An empty intersection of non-empty lists stays as
+ * `[]` (a real restriction) so a later layer cannot resurrect a skill.
+ *
+ * `effectiveAllowlist` is ALWAYS the configured restriction (when present)
+ * intersected with the seven allowed `skillPolicy` families, excluding
+ * `omoDisabled` and `projectLocalExcluded`. It is never `undefined`: an
+ * absent/invalid/unreadable configuration still leaves only the ceiling.
+ * `restricted` is true when a configured restriction exists or the effective
+ * list is empty.
+ */
+export function resolveNativeEnabledSkills({ manifest, ...options } = {}) {
+  const diagnostics = []
+  const { fileSystem } = resolveLiveReadOptions(options)
+  const policy = readSkillPolicyCeiling({ manifest, fileSystem })
+  diagnostics.push(...policy.diagnostics)
+
+  let view
+  try {
+    view = resolveNativePluginConfig({ manifest, ...options })
+  } catch (error) {
+    diagnostics.push(`Native V2 enabled skills: live config unreadable (${readFailureReason(error)}); enabled_skills has no configured restriction and the skillPolicy ceiling still limits the effective allow-list`)
+    return buildEnabledSkillsResolution({ configuredAllowlist: undefined, ceiling: policy.ceiling, diagnostics })
+  }
+
+  const profileField = profileResolutionField(view?.profileResolution)
+  noteProfileFallbackDisabled(diagnostics, view, "profile enabled_skills restriction is not applied; the skillPolicy ceiling still applies")
+
+  const failure = Array.isArray(view?.loadFailures) ? view.loadFailures[0] : undefined
+  if (failure !== undefined) {
+    const where = typeof failure.path === "string" ? `${failure.path}: ` : ""
+    diagnostics.push(`Native V2 enabled skills: live config unreadable (${where}${failure.reason ?? "unknown"}); enabled_skills has no configured restriction and the skillPolicy ceiling still limits the effective allow-list`)
+    return buildEnabledSkillsResolution({ configuredAllowlist: undefined, ceiling: policy.ceiling, diagnostics, profileField })
+  }
+
+  const declaration = view?.declarations?.enabled_skills
+  let configuredAllowlist
+  if (declaration === undefined || declaration.state === "undeclared") {
+    configuredAllowlist = undefined
+  } else if (declaration.state === "error") {
+    diagnostics.push("Native V2 enabled skills: enabled_skills was refused by the schema; no configured restriction applies and the skillPolicy ceiling still limits the effective allow-list")
+    configuredAllowlist = undefined
+  } else if (view?.enabled_skills === undefined) {
+    // A declared `[]` is identity and the fold keeps it undefined.
+    configuredAllowlist = undefined
+  } else if (!Array.isArray(view.enabled_skills)) {
+    diagnostics.push("Native V2 enabled skills: resolved enabled_skills is not a string list; no configured restriction applies and the skillPolicy ceiling still limits the effective allow-list")
+    configuredAllowlist = undefined
+  } else if (view.enabled_skills.length === 0) {
+    // An empty array here is the preserved result of intersecting non-empty
+    // lists: a real restriction that no later layer can widen.
+    configuredAllowlist = []
+    diagnostics.push("Native V2 enabled skills: enabled_skills is empty after intersecting every declared layer; no skill is enabled by the allow-list (an empty restriction is preserved)")
+  } else {
+    configuredAllowlist = canonicalizeEnabledSkillList(view.enabled_skills)
+  }
+
+  return buildEnabledSkillsResolution({ configuredAllowlist, ceiling: policy.ceiling, diagnostics, profileField })
 }
 
 export function readNativeMcpPolicy(manifest) {

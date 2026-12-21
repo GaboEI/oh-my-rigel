@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
 import { artifactsMatch } from "./build-artifact.mjs"
-import { buildExtension, COMPUTER_PRELUDE_ASSET_NAME, extensionBuildPaths, resolveOutputs } from "./build-extension-core.mjs"
+import { buildExtension, COMPUTER_PRELUDE_ASSET_NAME, extensionBuildPaths, resolveOutputs, SKILL_POLICY_ASSET_NAME } from "./build-extension-core.mjs"
 import { findStaleRuntimePersona } from "./persona-artifacts.mjs"
 
 export async function checkExtensionCurrent(options = {}) {
@@ -16,6 +16,7 @@ export async function checkExtensionCurrent(options = {}) {
     toolkitSdkOutput,
     rollbackRuntimeOutput,
     computerUseOutput,
+    skillPolicyOutput,
   } = resolveOutputs(options)
   const currentToolkitSdk = await readBuiltEntry(toolkitSdkOutput)
   if (currentToolkitSdk === undefined) return { ok: false, reason: "missing-output", output: toolkitSdkOutput }
@@ -33,6 +34,8 @@ export async function checkExtensionCurrent(options = {}) {
   if (currentAdvisorRuntime === undefined) return { ok: false, reason: "missing-output", output: advisorRuntimeOutput }
   const currentComputerUse = await readBuiltEntry(computerUseOutput)
   if (currentComputerUse === undefined) return { ok: false, reason: "missing-output", output: computerUseOutput }
+  const currentSkillPolicy = await readBuiltEntry(skillPolicyOutput)
+  if (currentSkillPolicy === undefined) return { ok: false, reason: "missing-output", output: skillPolicyOutput }
 
   const tempRoot = await mkdtemp(join(tmpdir(), "omo-senpi-build-check-"))
   const expected = {
@@ -44,6 +47,7 @@ export async function checkExtensionCurrent(options = {}) {
     toolkitSdkOutputPath: join(tempRoot, "runtime", "agent-toolkit-sdk", "sdk.js"),
     rollbackRuntimeOutputPath: join(tempRoot, "runtime", "rollback-migrate.js"),
     computerUseOutputPath: join(tempRoot, "omo-computer-use.js"),
+    skillPolicyOutputPath: join(tempRoot, "runtime", SKILL_POLICY_ASSET_NAME),
   }
   try {
     await buildExtension(expected)
@@ -67,6 +71,10 @@ export async function checkExtensionCurrent(options = {}) {
     const currentPrelude = await readFile(join(dirname(output), COMPUTER_PRELUDE_ASSET_NAME), "utf8").catch(() => undefined)
     if (currentPrelude !== expectedPrelude) {
       return { ok: false, reason: "stale-output", output: join(dirname(output), COMPUTER_PRELUDE_ASSET_NAME) }
+    }
+    const expectedSkillPolicy = await readFile(expected.skillPolicyOutputPath, "utf8")
+    if (currentSkillPolicy !== expectedSkillPolicy) {
+      return { ok: false, reason: "stale-output", output: skillPolicyOutput }
     }
     return { ok: true, output, taskOutput, memberOutput, advisorRuntimeOutput, computerUseOutput }
   } finally {

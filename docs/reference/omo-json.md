@@ -110,6 +110,7 @@ In a profiled installation of the native Rigel V2 runtime, the startup context a
   "git_master": { "commit_footer": false }, // opt-in commit footer (Native harness); no Co-authored-by trailer is ever emitted
   "telemetry": { "enabled": true }, // telemetry (Native harness), enabled by default
   "disabled_skills": [], // skill names hidden on every harness, unioned across layers
+  "enabled_skills": [],  // skill names allowed on every harness, intersected across layers ([] = no restriction)
   "[opencode]": {},     // OpenCode plugin config, freeform (see configuration.md)
   "[native]": {},       // OmO Native-only overrides, typed base keys
   "[codex]": {},        // Codex-only overrides, typed base keys
@@ -123,7 +124,7 @@ Source: `packages/omo-config-core/src/schema/config.ts`.
 
 ### Harness blocks
 
-`[opencode]` is a freeform record: it carries the full OpenCode plugin configuration documented in [`docs/reference/configuration.md`](./configuration.md) (background tasks, tmux, hooks, skills, and every other plugin key), and the strict schema does not validate its contents. `[native]` and `[codex]` are typed blocks accepting the shared base keys (`categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`, `model_profile`, `memory`, `telemetry`, `disabled_skills`), so a harness-specific override stays schema-checked.
+`[opencode]` is a freeform record: it carries the full OpenCode plugin configuration documented in [`docs/reference/configuration.md`](./configuration.md) (background tasks, tmux, hooks, skills, and every other plugin key), and the strict schema does not validate its contents. `[native]` and `[codex]` are typed blocks accepting the shared base keys (`categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`, `model_profile`, `memory`, `telemetry`, `disabled_skills`, `enabled_skills`), so a harness-specific override stays schema-checked.
 
 `[senpi]` is the legacy spelling of `[native]`, kept working for one release line. It is canonicalized to `[native]` when the config is read, so a config that cannot be rewritten still applies every value it sets, and the startup migration rewrites the key in the file once, naming it in a notice. When a file carries both blocks, `[native]` wins and the ignored `[senpi]` block is reported as a deprecation diagnostic.
 
@@ -139,6 +140,19 @@ The one supported way to turn a skill off. A name listed here is absent from the
 ```
 
 Security invariant: the OpenCode plugin honors `mcp_env_allowlist` and `browser_automation_engine.playwright_mcp_args` only from the user layer, including the user layer's own active profile block. Project layers cannot extend them.
+
+### `enabled_skills` (every harness)
+
+The allow-list counterpart to `disabled_skills`: only skill names listed here may run. It is accepted at the shared base, the `[harness]` blocks, the user and project layers, and the active profile, and it covers the bundled and host skills as well as `skill_mcp`. Precedence is **intersection**, not replacement or union: every declaration across the shared base, `[opencode]`, `profiles.<P>`, `profiles.<P>.[opencode]`, and the project layers is intersected, so a project layer can only narrow what the user layer allowed and can never widen it. `disabled_skills` is applied after the intersection, so a deny always wins over an allow.
+
+Canonical aliases are resolved before intersecting (`git-master` resolves to `git`, and `security-review` resolves to `security-research`), so a user layer declaring `["git"]` and a project layer declaring `["git-master"]` keep `git`. An empty `[]` means **no restriction** in this implementation, a deliberate deviation from the upstream proposal where an empty allow-list is not treated as identity. The manifest's `skillPolicy` is a separate ceiling: it contributes the seven allowed families (`bundled`, `gaboCore`, `gaboAvailable`, `omoAdopt`, `omoAdapt`, `omoProgressive`, `projectAligned`) and excludes `omoDisabled` and `projectLocalExcluded`, so `enabled_skills` can narrow within that ceiling but never admit a skill outside it. Unlike `skills.enable` in the OpenCode plugin, which only filters config-sourced skills, `enabled_skills` applies at the cross-harness registration surface.
+
+```jsonc
+// ~/.omo/omo.jsonc
+{
+  "enabled_skills": ["frontend", "git-master"]
+}
+```
 
 ### `telemetry` (Native harness)
 

@@ -62,6 +62,11 @@ const computerUseOutputPath = join(process.env.OMO_SENPI_PLUGIN_OUTPUT ?? plugin
 // same contract as the staged personas, so omo.js carries none of the ~29 KB of prelude text (#9113).
 export const COMPUTER_PRELUDE_ASSET_NAME = "assets.generated.json"
 const computerPreludeAssetSource = join(repoRoot, "packages", "senpi-desktop-prelude", "src", "assets.generated.json")
+// The package-owned skill policy asset: derived from the profile manifest at build time, so the
+// published plugin never reads the profile manifest from a consumer project's ancestor tree.
+export const SKILL_POLICY_ASSET_NAME = "skill-policy.json"
+const skillPolicyAssetSource = join(repoRoot, "profiles", "gabo", "integration-manifest.json")
+const skillPolicyOutputPath = join(process.env.OMO_SENPI_PLUGIN_OUTPUT ?? pluginRoot, "runtime", SKILL_POLICY_ASSET_NAME)
 const rollbackRuntimeEntryPath = join(packageRoot, "src", "extension", "rollback-migrate-runtime.ts")
 const rollbackRuntimeOutputPath = join(process.env.OMO_SENPI_PLUGIN_OUTPUT ?? pluginRoot, "runtime", "rollback-migrate.js")
 const builtinModuleNames = builtinModules.filter((moduleName) => !moduleName.startsWith("_")).sort()
@@ -97,6 +102,7 @@ export const extensionBuildPaths = {
   advisorRuntimeOutputPath,
   rollbackRuntimeOutputPath,
   computerUseOutputPath,
+  skillPolicyOutputPath,
 }
 
 // An explicit path wins; with only `outputPath` set, every sidecar lands beside it.
@@ -113,7 +119,21 @@ export function resolveOutputs(options) {
     toolkitSdkOutput: sibling(options.toolkitSdkOutputPath, toolkitSdkOutputPath, join("runtime", "agent-toolkit-sdk", "sdk.js")),
     rollbackRuntimeOutput: sibling(options.rollbackRuntimeOutputPath, rollbackRuntimeOutputPath, join("runtime", "rollback-migrate.js")),
     computerUseOutput: sibling(options.computerUseOutputPath, computerUseOutputPath, "omo-computer-use.js"),
+    skillPolicyOutput: sibling(options.skillPolicyOutputPath, skillPolicyOutputPath, join("runtime", SKILL_POLICY_ASSET_NAME)),
   }
+}
+
+export async function stageSkillPolicyAsset(outputPath) {
+  const manifest = JSON.parse(await readFile(skillPolicyAssetSource, "utf8"))
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+    throw new Error("profiles/gabo/integration-manifest.json must contain a JSON object")
+  }
+  const { skillPolicy } = manifest
+  if (typeof skillPolicy !== "object" || skillPolicy === null || Array.isArray(skillPolicy)) {
+    throw new Error("profiles/gabo/integration-manifest.json must contain a skillPolicy object")
+  }
+  await mkdir(dirname(outputPath), { recursive: true })
+  await writeFile(outputPath, `${JSON.stringify({ skillPolicy }, null, 2)}\n`)
 }
 
 export async function buildExtension(options = {}) {
@@ -134,6 +154,7 @@ export async function buildExtension(options = {}) {
     toolkitSdkOutput,
     rollbackRuntimeOutput,
     computerUseOutput,
+    skillPolicyOutput,
   } = resolveOutputs(options)
   const toolkitSdkInputs = await buildEntry(toolkitSdkEntryPath, toolkitSdkOutput, buildDefines, sdkExternalSpecifiers)
   const mainInputs = await buildEntry(entryPath, output, buildDefines)
@@ -148,6 +169,7 @@ export async function buildExtension(options = {}) {
   await Promise.all([
     stageRuntimePersonas(repoRoot, dirname(output)),
     writeFile(join(dirname(output), COMPUTER_PRELUDE_ASSET_NAME), await readFile(computerPreludeAssetSource, "utf8")),
+    stageSkillPolicyAsset(skillPolicyOutput),
   ])
   return {
     mainInputs,

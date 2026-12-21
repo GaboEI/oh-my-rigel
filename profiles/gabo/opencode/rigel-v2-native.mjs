@@ -45,7 +45,7 @@ import { createNativeWebFetchRedirectGuard, updateNativeWebFetchDefinition } fro
 import { createNativePlanFormatValidator } from "./rigel-v2-native-plan-format-validator.mjs"
 import { createNativePrometheusMdOnly } from "./rigel-v2-native-prometheus-md-only.mjs"
 import manifest from "./rigel-v2-native-agent-manifest.mjs"
-import { checkNativeHostVersion, readLiveAgentOverridesSource, readNativeBundledVersion, readNativeMaxTools, readNativeMcpBuiltinsPolicy, readNativeRepoRoot, readNativeTruncateAllToolOutputs, resolveNativeDefaultUltrawork, resolveNativeDisabledLists, resolveNativeGates, resolveNativeMcpEnvAllowlist, resolveNativeOpenclaw, resolveNativePreemptiveThreshold } from "./rigel-v2-native-config.mjs"
+import { checkNativeHostVersion, readLiveAgentOverridesSource, readNativeBundledVersion, readNativeMaxTools, readNativeMcpBuiltinsPolicy, readNativeRepoRoot, readNativeTruncateAllToolOutputs, resolveNativeDefaultUltrawork, resolveNativeDisabledLists, resolveNativeEnabledSkills, resolveNativeGates, resolveNativeMcpEnvAllowlist, resolveNativeOpenclaw, resolveNativePreemptiveThreshold } from "./rigel-v2-native-config.mjs"
 import { installGoalStatePath } from "./rigel-v2-native-goal-state.mjs"
 import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { bakedTaskSystemGate, registerNativeAgents } from "./rigel-v2-native-agents.mjs"
@@ -689,6 +689,15 @@ export default {
       env: process.env,
       profileContext,
     })
+    // Enabled-skills allow-list authority: resolved ONCE with the same chain so
+    // every skill surface below (host registry, host-skill source, delegated
+    // child injection, skill_mcp, reminders and commands) reads one value.
+    const enabledSkillsResolution = resolveNativeEnabledSkills({
+      manifest,
+      directory: location.directory,
+      env: process.env,
+      profileContext,
+    })
     // MCP env allowlist authority (phase 5): the tier-2 `.mcp.json` expansion
     // grant is user-layer only and FAIL-CLOSED, so an unreadable or refused user
     // declaration grants nothing instead of resurrecting the installed grants.
@@ -699,10 +708,11 @@ export default {
       env: process.env,
       profileContext,
     })
-    for (const diagnostic of [...disabledListResolution.diagnostics, ...mcpEnvAllowlistResolution.diagnostics]) {
+    for (const diagnostic of [...disabledListResolution.diagnostics, ...enabledSkillsResolution.diagnostics, ...mcpEnvAllowlistResolution.diagnostics]) {
       console.error(`[oh-my-rigel] ${diagnostic}`)
     }
     const disabledLists = disabledListResolution.lists
+    const effectiveEnabledSkills = enabledSkillsResolution.effectiveAllowlist
     const mcpEnvAllowlist = mcpEnvAllowlistResolution.allowlist
     if (typeof context?.tool?.transform !== "function") {
       throw new Error("OpenCode V2 tool.transform is unavailable")
@@ -916,6 +926,7 @@ export default {
         // declared one), so a skill named only in the LIVE config never reaches
         // the registry it would otherwise be served and injected from.
         disabledSkills: disabledLists.skills,
+        enabledSkills: effectiveEnabledSkills,
         // Surface blocked project links and load failures through the runtime log.
         onDiagnostic: reportSkillDiagnostic,
       })
@@ -928,6 +939,7 @@ export default {
       context,
       baseSkills: skillRegistry.skills,
       disabledSkills: disabledLists.skills,
+      enabledSkills: effectiveEnabledSkills,
       contract: { env: process.env, userCategories },
     })
     // Forward the same fail-closed user-scope env grant list the tier-2 `.mcp.json`
@@ -1001,7 +1013,7 @@ export default {
     // name through the discovered registry and inject the body. Disabled or
     // target-restricted names resolve to nothing and are reported, never faked.
     const resolveSkillForChild = async (name) => {
-      const selected = selectSkillsForChild(skillRegistry.skills, [name])
+      const selected = selectSkillsForChild(skillRegistry.skills, [name], { disabledSkills: disabledLists.skills, enabledSkills: effectiveEnabledSkills })
       const match = selected.injected?.[0]
       return match ? { name: match.name, body: match.body } : undefined
     }

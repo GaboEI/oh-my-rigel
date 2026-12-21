@@ -11,12 +11,14 @@ import {
   formatSkillInjection,
   getAgentConfigKey,
   isSkillAllowedForTargetAgent,
+  isSkillEnabled,
   matchSkillByName,
   parseFrontmatter,
   readRuntimeHostSkills,
   registerNativeSkills,
   selectSkillsForChild,
 } from "./rigel-v2-native-skills.mjs"
+import { resolveNativeEnabledSkills } from "./rigel-v2-native-config.mjs"
 import { availableCategoryNames } from "./rigel-v2-native-categories.mjs"
 import { resolveDelegationToolName } from "./rigel-v2-native-flow-guards.mjs"
 import { TEAM_MODE_CREATE_CALL } from "./rigel-v2-native-team-mode-command.mjs"
@@ -561,5 +563,160 @@ describe("#given project-scoped skill links", () => {
     expect(managed?.rawBody).toBe("MANAGED_BODY")
     expect(managed?.scope).toBe("project")
     expect(diagnostics.some((diagnostic) => diagnostic.category === "skill-link-blocked")).toBe(false)
+  })
+})
+
+describe("#given the manifest skillPolicy ceiling through the real resolver", () => {
+  test("#when a skill is outside the skillPolicy families #then the effective allow-list blocks it even when configured", () => {
+    // given: `dev-browser` lives in the excluded `omoDisabled` family
+    const root = makeRoot()
+    const home = path.join(root, "home")
+    const projectDir = path.join(root, "project")
+    fs.mkdirSync(projectDir, { recursive: true })
+    writeLiveConfig(home, { "[opencode]": { enabled_skills: ["prompt-master", "dev-browser"] } })
+    // when
+    const resolved = resolveNativeEnabledSkills({
+      manifest: {},
+      directory: projectDir,
+      env: { HOME: home, USERPROFILE: home },
+    })
+    // then
+    expect(resolved.effectiveAllowlist).toEqual(["prompt-master"])
+  })
+
+  test("#when the configured enabled_skills is empty #then no restriction is reported and the ceiling still applies", () => {
+    // given
+    const root = makeRoot()
+    const home = path.join(root, "home")
+    const projectDir = path.join(root, "project")
+    fs.mkdirSync(projectDir, { recursive: true })
+    writeLiveConfig(home, { "[opencode]": { enabled_skills: [] } })
+    // when
+    const resolved = resolveNativeEnabledSkills({
+      manifest: {},
+      directory: projectDir,
+      env: { HOME: home, USERPROFILE: home },
+    })
+    // then
+    expect(resolved.configuredAllowlist).toBeUndefined()
+    expect(resolved.effectiveAllowlist).toEqual(expect.arrayContaining(["prompt-master", "debugging", "git"]))
+    expect(resolved.effectiveAllowlist).not.toContain("dev-browser")
+    expect(resolved.effectiveAllowlist).not.toContain("watchdogvpn-session-start")
+  })
+})
+
+function writeLiveConfig(home, config) {
+  fs.mkdirSync(path.join(home, ".omo"), { recursive: true })
+  fs.writeFileSync(path.join(home, ".omo", "omo.jsonc"), `${JSON.stringify(config)}\n`, "utf8")
+}
+
+describe("#given an effective enabled_skills allow-list", () => {
+  test("#when a discovered skill is named by an alias #then only allow-listed names register and the alias resolves", async () => {
+    // given
+    const root = makeRoot()
+    const home = makeRoot()
+    const projectDir = path.join(root, "work")
+    writeSkill(projectDir, ".agents/skills/alpha", "alpha", { frontmatter: "name: alpha\ndescription: Alpha", body: "ALPHA_BODY" })
+    writeSkill(projectDir, ".agents/skills/beta", "beta", { frontmatter: "name: beta\ndescription: Beta", body: "BETA_BODY" })
+    writeSkill(projectDir, ".agents/skills/git", "git", { frontmatter: "name: git\ndescription: Git", body: "GIT_BODY" })
+    const added = []
+    const context = {
+      location: { directory: projectDir },
+      skill: { transform: async (callback) => { callback({ add: (info) => added.push(info), list: () => [] }); return { dispose() {} } } },
+    }
+    // when
+    const registry = await registerNativeSkills(context, {
+      directory: projectDir,
+      home,
+      env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") },
+      enabledSkills: ["alpha", "git-master"],
+    })
+    // then
+    expect(registry.skills.map((skill) => skill.name)).toEqual(["alpha", "git"])
+    expect(added.map((info) => info.name)).toEqual(["alpha", "git"])
+  })
+
+  test("#when a skill is both allow-listed and disabled #then the deny wins", async () => {
+    // given
+    const root = makeRoot()
+    const home = makeRoot()
+    const projectDir = path.join(root, "work")
+    writeSkill(projectDir, ".agents/skills/alpha", "alpha", { frontmatter: "name: alpha\ndescription: Alpha", body: "ALPHA_BODY" })
+    writeSkill(projectDir, ".agents/skills/beta", "beta", { frontmatter: "name: beta\ndescription: Beta", body: "BETA_BODY" })
+    const context = { location: { directory: projectDir }, skill: { transform: async (callback) => { callback({ add() {}, list: () => [] }); return { dispose() {} } } } }
+    // when
+    const registry = await registerNativeSkills(context, {
+      directory: projectDir,
+      home,
+      env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") },
+      enabledSkills: ["alpha", "beta"],
+      disabledSkills: ["beta"],
+    })
+    // then
+    expect(registry.skills.map((skill) => skill.name)).toEqual(["alpha"])
+  })
+
+  test("#when an empty effective allow-list results from a disjoint intersection #then no skill registers", async () => {
+    // given
+    const root = makeRoot()
+    const home = makeRoot()
+    const projectDir = path.join(root, "work")
+    writeSkill(projectDir, ".agents/skills/alpha", "alpha", { frontmatter: "name: alpha\ndescription: Alpha", body: "ALPHA_BODY" })
+    const context = { location: { directory: projectDir }, skill: { transform: async (callback) => { callback({ add() {}, list: () => [] }); return { dispose() {} } } } }
+    // when
+    const registry = await registerNativeSkills(context, {
+      directory: projectDir,
+      home,
+      env: { HOME: home, XDG_CONFIG_HOME: path.join(home, "empty") },
+      enabledSkills: [],
+    })
+    // then
+    expect(registry.skills).toEqual([])
+  })
+
+  test("#when host skills merge #then allow-listed and non-denied host skills survive", async () => {
+    // given
+    const context = { skill: { list: async () => [
+      { id: "alpha", name: "alpha", content: "ALPHA_BODY" },
+      { id: "beta", name: "beta", content: "BETA_BODY" },
+      { id: "omega", name: "omega", content: "OMEGA_BODY" },
+      { id: "git", name: "git", content: "GIT_BODY" },
+    ] } }
+    const resolveSkills = createRuntimeHostSkillSource({
+      context,
+      baseSkills: [],
+      enabledSkills: ["alpha", "omega", "git-master"],
+      disabledSkills: ["omega"],
+    })
+    // when
+    const merged = await resolveSkills()
+    // then
+    expect(merged.map((skill) => skill.name)).toEqual(["alpha", "git"])
+  })
+
+  test("#when a child requests allow-listed, denied, and out-of-list skills #then only allowed bodies inject", () => {
+    // given
+    const skills = [
+      { name: "alpha", rawBody: "ALPHA_BODY", scope: "project" },
+      { name: "beta", rawBody: "BETA_BODY", scope: "project" },
+      { name: "git", rawBody: "GIT_BODY", scope: "project" },
+    ]
+    // when
+    const allowed = selectSkillsForChild(skills, ["alpha", "beta", "git"], { enabledSkills: ["alpha", "git-master"] })
+    const denied = selectSkillsForChild(skills, ["alpha", "beta"], { enabledSkills: ["alpha", "beta"], disabledSkills: ["beta"] })
+    // then
+    expect(allowed.injected).toEqual([
+      { name: "alpha", body: "ALPHA_BODY" },
+      { name: "git", body: "GIT_BODY" },
+    ])
+    expect(allowed.missing).toEqual(["beta"])
+    expect(denied.injected).toEqual([{ name: "alpha", body: "ALPHA_BODY" }])
+    expect(denied.missing).toEqual(["beta"])
+  })
+
+  test("#when an allow-list omits a skill #then isSkillEnabled rejects it while an absent allow-list allows it", () => {
+    expect(isSkillEnabled({ name: "git" }, ["git-master"])).toBe(true)
+    expect(isSkillEnabled({ name: "beta" }, ["git-master"])).toBe(false)
+    expect(isSkillEnabled({ name: "beta" }, undefined)).toBe(true)
   })
 })

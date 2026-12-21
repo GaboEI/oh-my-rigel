@@ -500,6 +500,8 @@ Selected built-in skills: `playwright`, `playwright-cli`, `dev-browser`, `git-ma
 
 Disable built-in skills: `{ "disabled_skills": ["playwright"] }`. `disabled_skills` is also a shared base key of `~/.omo/omo.jsonc`, honored by every harness including OmO Native (for example `{ "disabled_skills": ["frontend", "visual-qa"] }`); user and project layers are unioned. `skills.enable` below only filters config-sourced skills, not builtin, native, or bundled ones - use `disabled_skills` to hide those.
 
+Allow only selected skills: `{ "enabled_skills": ["frontend", "git-master"] }`. Like `disabled_skills`, `enabled_skills` is a shared base key of `~/.omo/omo.jsonc` honored by every harness and every layer (`[opencode]`, profile, user, and project). Its precedence is intersection: a project layer can narrow but never widen what the user layer allowed. `disabled_skills` is applied afterwards and always wins. An empty `[]` means no restriction (a deliberate deviation from the upstream proposal), and canonical aliases such as `git-master` -> `git` and `security-review` -> `security-research` are resolved before intersecting. The manifest's `skillPolicy` remains the ceiling: `enabled_skills` cannot admit a skill outside its allowed families. This differs from `skills.enable` below, which only filters config-sourced skills.
+
 #### Skills Configuration
 
 ```json

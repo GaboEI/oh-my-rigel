@@ -580,6 +580,8 @@ Loaded skill display priority follows this order: `project > user > opencode > b
 
 Disable built-in skills via `disabled_skills: ["playwright"]` in config; the same key at the shared base of `~/.omo/omo.jsonc` hides a skill on every harness, including the bundled `frontend` / `visual-qa` skills on OmO Native.
 
+Allow only selected skills via `enabled_skills: ["frontend", "git-master"]` in config or at the shared base of `~/.omo/omo.jsonc`. Layers are intersected rather than unioned, so a project layer can only narrow what the user layer allowed; `disabled_skills` is applied afterwards and always wins. Canonical aliases (`git-master` -> `git`, `security-review` -> `security-research`) are resolved before intersecting, `enabled_skills: []` means no restriction (a deliberate deviation from the upstream proposal), and the manifest's `skillPolicy` remains the ceiling the allow-list cannot exceed.
+
 ### Category + Skill Combo Strategies
 
 You can create powerful specialized agents by combining Categories and Skills.

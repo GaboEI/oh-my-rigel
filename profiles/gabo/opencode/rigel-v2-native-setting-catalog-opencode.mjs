@@ -95,6 +95,14 @@ export const OPENCODE_SETTINGS = Object.freeze([
     note: "Live denylist enforced at registration from the resolved user+project chain.",
   },
   {
+    key: "[opencode].enabled_skills",
+    tier: "live",
+    kind: "list",
+    validation: { type: "array", itemType: "string" },
+    evidence: [`${CONFIG}:2079`, `${CONFIG}:2262`],
+    note: "Live skill allow-list. Declarations intersect across layers; an empty list imposes no restriction, and `disabled_skills` is applied afterwards.",
+  },
+  {
     key: "[opencode].disabled_hooks",
     tier: "live",
     kind: "list",

@@ -104,4 +104,73 @@ describe("bundled skill disable on the Native surface", () => {
     expect(names).not.toContain("visual-qa")
     expect(names).toContain("git-master")
   })
+
+  it("#given enabled_skills names frontend and git-master #when the Native skill set resolves #then only those bundled skills remain", async () => {
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(join(home, ".omo", "omo.jsonc"), JSON.stringify({ enabled_skills: ["frontend", "git-master"] }), "utf-8")
+
+    const names = await resolveNativeSkillNames(cwd)
+
+    expect(names).toContain("frontend")
+    expect(names).toContain("git-master")
+    expect(names).not.toContain("visual-qa")
+  })
+
+  it("#given user and project enabled_skills lists differ #when the Native skill set resolves #then the allow-lists intersect", async () => {
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(join(home, ".omo", "omo.jsonc"), JSON.stringify({ enabled_skills: ["frontend", "git-master"] }), "utf-8")
+    mkdirSync(join(cwd, ".omo"), { recursive: true })
+    writeFileSync(join(cwd, ".omo", "omo.jsonc"), JSON.stringify({ enabled_skills: ["frontend", "visual-qa"] }), "utf-8")
+
+    const names = await resolveNativeSkillNames(cwd)
+
+    expect(names).toContain("frontend")
+    expect(names).not.toContain("git-master")
+    expect(names).not.toContain("visual-qa")
+  })
+
+  it("#given enabled_skills allows a skill that disabled_skills also names #when the Native skill set resolves #then the denylist wins", async () => {
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(
+      join(home, ".omo", "omo.jsonc"),
+      JSON.stringify({ enabled_skills: ["frontend", "visual-qa"], disabled_skills: ["frontend"] }),
+      "utf-8",
+    )
+
+    const names = await resolveNativeSkillNames(cwd)
+
+    expect(names).not.toContain("frontend")
+    expect(names).toContain("visual-qa")
+    expect(names).not.toContain("git-master")
+  })
+
+  it("#given an empty config #when the Native skill set resolves #then ultimate-browsing and dev-browser stay blocked by the ceiling", async () => {
+    const names = await resolveNativeSkillNames(cwd)
+
+    expect(names).not.toContain("ultimate-browsing")
+    expect(names).not.toContain("dev-browser")
+  })
+
+  it("#given disabled_skills names git without enabled_skills #when the Native skill set resolves #then the alias blocks git-master", async () => {
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(join(home, ".omo", "omo.jsonc"), JSON.stringify({ disabled_skills: ["git"] }), "utf-8")
+
+    const names = await resolveNativeSkillNames(cwd)
+
+    expect(names).not.toContain("git-master")
+    expect(names).toContain("frontend")
+  })
+
+  it("#given user and project enabled_skills are disjoint #when the Native skill set resolves #then the empty intersection is preserved", async () => {
+    mkdirSync(join(home, ".omo"), { recursive: true })
+    writeFileSync(join(home, ".omo", "omo.jsonc"), JSON.stringify({ enabled_skills: ["frontend"] }), "utf-8")
+    mkdirSync(join(cwd, ".omo"), { recursive: true })
+    writeFileSync(join(cwd, ".omo", "omo.jsonc"), JSON.stringify({ enabled_skills: ["visual-qa"] }), "utf-8")
+
+    const names = await resolveNativeSkillNames(cwd)
+
+    expect(names).not.toContain("frontend")
+    expect(names).not.toContain("visual-qa")
+    expect(names).not.toContain("git-master")
+  })
 })

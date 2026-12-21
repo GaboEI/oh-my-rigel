@@ -24,14 +24,18 @@
  *    and layer-inner (nearest project wins). A scalar or `replace` key keeps its
  *    highest-precedence declaration, while a `union` list key ACCUMULATES every
  *    declaration in that same fold order (first seen first), because that is the
- *    list `mergeConfigViews` hands the runtime. Reporting only the last raw
- *    declaration of a denylist reports a value the runtime never runs with.
+ *    list `mergeConfigViews` hands the runtime. An `intersection` list key
+ *    INTERSECTS its non-empty declarations in that same fold order (an empty
+ *    declaration is identity), because that is the allow-list the runtime runs
+ *    with. Reporting only the last raw declaration of a folded list reports a
+ *    value the runtime never runs with.
  *
  * Pure by contract: no file system, no environment, no clock.
  */
 import { readJsoncValue } from "./rigel-v2-native-jsonc-edit.mjs"
 import { isPlainObject } from "./rigel-v2-native-jsonc-parse.mjs"
 import { lookupSetting, normalizeSettingKey } from "./rigel-v2-native-setting-catalog.mjs"
+import { resolveSkillAlias } from "./rigel-v2-native-skill-aliases.mjs"
 
 /** The harness block a catalog key may be nested under. */
 export const SETTING_HARNESS_BLOCK = "[opencode]"
@@ -65,6 +69,20 @@ const UNION_SETTING_ROOT_KEYS = Object.freeze([
  * not be reported as an effective denial.
  */
 const PROFILE_ROOT_UNION_KEYS = Object.freeze(["disabled_skills"])
+
+/**
+ * The list keys the reader's fold INTERSECTS instead of replacing or unioning:
+ * an allow-list can only narrow across declarations, so a project layer can
+ * never widen what a user layer restricted. Mirrors the `intersection` kind in
+ * `DECLARATION_ROOT_KINDS` in `rigel-v2-native-config.mjs`.
+ */
+const INTERSECTION_SETTING_ROOT_KEYS = Object.freeze(["enabled_skills"])
+
+/**
+ * The intersection keys the reader admits at a PROFILE ROOT
+ * (`profiles.<P>.<key>`), like the union profile root list above.
+ */
+const PROFILE_ROOT_INTERSECTION_KEYS = Object.freeze(["enabled_skills"])
 
 /**
  * The union key the reader accepts from USER-scope layers only: a project layer
@@ -251,23 +269,32 @@ function unionRootKeyOf(key) {
   return settingPathFor(key)[0]
 }
 
-/** Whether this entry is a union list the reader accumulates across declarations. */
-function isUnionSettingEntry(entry) {
+/** Whether this entry is a string list the reader may fold specially. */
+function isStringListSettingEntry(entry) {
   if (entry === null || typeof entry !== "object") return false
   if (entry.kind !== "list") return false
   const validation = entry.validation
   if (validation === null || typeof validation !== "object") return false
-  if (validation.type !== "array" || validation.itemType !== "string") return false
-  return UNION_SETTING_ROOT_KEYS.includes(unionRootKeyOf(entry.key))
+  return validation.type === "array" && validation.itemType === "string"
+}
+
+/** Whether this entry is a union list the reader accumulates across declarations. */
+function isUnionSettingEntry(entry) {
+  return isStringListSettingEntry(entry) && UNION_SETTING_ROOT_KEYS.includes(unionRootKeyOf(entry.key))
+}
+
+/** Whether this entry is an intersection list the reader narrows across declarations. */
+function isIntersectionSettingEntry(entry) {
+  return isStringListSettingEntry(entry) && INTERSECTION_SETTING_ROOT_KEYS.includes(unionRootKeyOf(entry.key))
 }
 
 /**
- * Every placement the reader folds for a UNION key, lowest precedence first,
- * each carrying the dotted `at` a declaration record would name. This is the
- * reader's own `PLUGIN_PLACEMENTS` order restricted to what its fold actually
- * admits for a union key, and the last entry is still the write target.
+ * Every placement the reader folds for a folded list key, lowest precedence
+ * first, each carrying the dotted `at` a declaration record would name. This is
+ * the reader's own `PLUGIN_PLACEMENTS` order restricted to what its fold
+ * actually admits for that key, and the last entry is still the write target.
  */
-function settingUnionPlacementsFor(key, profileName) {
+function settingListPlacementsFor(key, profileName, profileRootKeys) {
   const settingPath = settingPathFor(key)
   const profile = typeof profileName === "string" && profileName !== "" ? profileName : undefined
   const placements = [
@@ -275,7 +302,7 @@ function settingUnionPlacementsFor(key, profileName) {
     { segments: [SETTING_HARNESS_BLOCK], at: `${SETTING_HARNESS_BLOCK}.` },
   ]
   if (profile !== undefined) {
-    if (PROFILE_ROOT_UNION_KEYS.includes(settingPath[0])) {
+    if (profileRootKeys.includes(settingPath[0])) {
       placements.push({ segments: ["profiles", profile], at: `profiles.${profile}.` })
     }
     placements.push({ segments: ["profiles", profile, SETTING_HARNESS_BLOCK], at: `profiles.${profile}.${SETTING_HARNESS_BLOCK}.` })
@@ -302,7 +329,7 @@ function readUnionSetting({ entry, profileName, layers }) {
   const collected = []
   const sources = []
   let found = false
-  for (const placement of settingUnionPlacementsFor(entry.key, profileName)) {
+  for (const placement of settingListPlacementsFor(entry.key, profileName, PROFILE_ROOT_UNION_KEYS)) {
     for (const layer of layers) {
       if (layer === null || typeof layer !== "object" || layer.ok === false) continue
       if (userScopeOnly && layer.scope !== "user") continue
@@ -324,18 +351,69 @@ function readUnionSetting({ entry, profileName, layers }) {
 }
 
 /**
+ * The effective value of an INTERSECTION list: every declaration the reader
+ * folds is canonicalized per layer, then narrows the allow-list, deduped
+ * first-seen in the reader's own placement-major / layer-inner order. An empty
+ * declaration is identity (no restriction); a non-array declaration contributes
+ * nothing, exactly like `parseConfigView`. `found` reports that some layer
+ * authored the key, so an explicit `[]` never reads as undeclared.
+ */
+function readIntersectionSetting({ entry, profileName, layers }) {
+  const sources = []
+  let found = false
+  let restricted = false
+  let narrowed = []
+  for (const placement of settingListPlacementsFor(entry.key, profileName, PROFILE_ROOT_INTERSECTION_KEYS)) {
+    for (const layer of layers) {
+      if (layer === null || typeof layer !== "object" || layer.ok === false) continue
+      const read = readJsoncValue(layer.text, placement.segments)
+      if (read.ok !== true || read.found !== true) continue
+      if (!Array.isArray(read.value)) continue
+      found = true
+      sources.push({ path: layer.path, at: placement.at })
+      const declared = []
+      const seen = new Set()
+      for (const item of read.value) {
+        if (typeof item !== "string") continue
+        const canonical = resolveSkillAlias(item)
+        if (canonical.length === 0 || seen.has(canonical)) continue
+        seen.add(canonical)
+        declared.push(canonical)
+      }
+      if (declared.length === 0) continue
+      if (!restricted) {
+        restricted = true
+        narrowed = declared
+      } else {
+        const allowed = new Set(declared)
+        narrowed = narrowed.filter((item) => allowed.has(item))
+      }
+    }
+  }
+  return {
+    found,
+    value: found ? (restricted ? [...narrowed] : []) : undefined,
+    source: sources.at(-1)?.path,
+    sources,
+    intersection: true,
+  }
+}
+
+/**
  * The CURRENT effective value of one entry, folded like the reader. `layers`
  * must be in the reader's own order (user first, then projects farthest-first)
  * and carry the parsed `text` of each loaded layer; an unreadable layer is
  * skipped here because this is a read, not a write decision.
  *
- * A `union` list key is accumulated (`readUnionSetting`); every other key keeps
+ * A `union` list key is accumulated (`readUnionSetting`), an `intersection`
+ * list key is narrowed (`readIntersectionSetting`), and every other key keeps
  * its highest-precedence declaration, which is what a `replace` fold carries.
  */
 export function readEffectiveSetting({ entry, profileName, layers = [] } = {}) {
   if (entry === null || entry === undefined) return { found: false, value: undefined, source: undefined }
   if (replacedSectionRootFor(entry) !== undefined) return readReplacedSectionSetting({ entry, profileName, layers })
   if (isUnionSettingEntry(entry)) return readUnionSetting({ entry, profileName, layers })
+  if (isIntersectionSettingEntry(entry)) return readIntersectionSetting({ entry, profileName, layers })
   const settingPath = settingPathFor(entry.key)
   let found = false
   let value

@@ -189,6 +189,14 @@ export const SHARED_SETTINGS = Object.freeze([
     note: "Canonical cross-harness skill denylist. The adapter resolves it live from the union of layers, so an added or removed name takes effect on the next session.",
   },
   {
+    key: "enabled_skills",
+    tier: "live",
+    kind: "list",
+    validation: { type: "array", itemType: "string" },
+    evidence: ["packages/omo-config-core/src/schema/config.ts:51", "profiles/gabo/opencode/rigel-v2-native-config.mjs:2262"],
+    note: "Canonical cross-harness skill allow-list. Layers intersect (never union), canonical aliases are resolved before intersecting, an empty list imposes no restriction, and `disabled_skills` still wins.",
+  },
+  {
     key: "openclaw",
     tier: "live",
     kind: "section",

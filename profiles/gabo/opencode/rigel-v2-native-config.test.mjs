@@ -26,6 +26,7 @@ import {
   readNativeMcpPolicy,
   readNativePreemptiveThreshold,
   resolveNativeDisabledLists,
+  resolveNativeEnabledSkills,
   resolveNativeMcpEnvAllowlist,
   resolveNativePluginConfig,
   resolveNativePreemptiveThreshold,
@@ -1698,5 +1699,258 @@ describe("#given models_distribution", () => {
     const view = fixture.resolve()
     expect(view.models_distribution).toBe("sequential")
     expect(view.diagnostics.some((line) => line.includes("models_distribution ignored (invalid value)"))).toBe(true)
+  })
+})
+
+// --- N41: `enabled_skills` as a cross-layer allow-list ---
+// `enabled_skills` is an ALLOW-list: layers intersect (a project can never
+// widen what the user restricted), aliases are canonicalized per layer before
+// the fold, and the profile `skillPolicy` is an unconditional ceiling even when
+// no layer configured a restriction.
+function resolveEnabled(fixture, env = {}, options = {}) {
+  return resolveNativeEnabledSkills({
+    directory: fixture.project,
+    ...options,
+    env: { HOME: fixture.home, USERPROFILE: fixture.home, ...env },
+  })
+}
+
+describe("#given enabled_skills in user, profile and project layers", () => {
+  test("#when the view and resolver run #then the allow-list intersects across every placement", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{
+      "[opencode]": { "enabled_skills": ["Git-Master", "frontend", "debugging"] },
+      "profiles": {
+        "gabo": {
+          "enabled_skills": ["git", "frontend"],
+          "[opencode]": { "enabled_skills": ["git"] },
+        },
+      },
+    }`)
+    fixture.writeProject(`{ "[opencode]": { "enabled_skills": ["git", "frontend", "debugging"] } }`)
+    // when
+    const view = fixture.resolve({ OMO_PROFILE: "gabo" })
+    const resolved = resolveEnabled(fixture, { OMO_PROFILE: "gabo" })
+    // then
+    expect(view.enabled_skills).toEqual(["git"])
+    expect(declaredState(view, "enabled_skills")).toBe("declared")
+    expect(view.declarations.enabled_skills.sources).toHaveLength(4)
+    expect(resolved.configuredAllowlist).toEqual(["git"])
+    expect(resolved.effectiveAllowlist).toEqual(["git"])
+    expect(resolved.restricted).toBe(true)
+  })
+})
+
+describe("#given aliases declared across layers", () => {
+  test("#when each layer is canonicalized before the fold #then aliases intersect with canonical names", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": ["git-master", "security-review"] } }`)
+    fixture.writeProject(`{ "[opencode]": { "enabled_skills": ["git", "security-research"] } }`)
+    // when
+    const view = fixture.resolve()
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(view.enabled_skills).toEqual(["git", "security-research"])
+    expect(resolved.configuredAllowlist).toEqual(["git", "security-research"])
+    expect(resolved.effectiveAllowlist).toEqual(["git", "security-research"])
+  })
+})
+
+describe("#given an isolated empty enabled_skills declaration", () => {
+  test("#when the only layer declares [] #then there is no configured restriction", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": [] } }`)
+    // when
+    const view = fixture.resolve()
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(view.enabled_skills).toBeUndefined()
+    expect(declaredState(view, "enabled_skills")).toBe("declared")
+    expect(resolved.configuredAllowlist).toBeUndefined()
+    expect(resolved.restricted).toBe(false)
+    expect(resolved.effectiveAllowlist).toContain("frontend")
+    expect(resolved.effectiveAllowlist).not.toContain("dev-browser")
+  })
+
+  test("#when one layer declares [] beside a non-empty declaration #then the non-empty list survives", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": [] } }`)
+    fixture.writeProject(`{ "[opencode]": { "enabled_skills": ["frontend"] } }`)
+    // when
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(resolved.configuredAllowlist).toEqual(["frontend"])
+    expect(resolved.effectiveAllowlist).toEqual(["frontend"])
+    expect(resolved.restricted).toBe(true)
+  })
+})
+
+describe("#given two disjoint non-empty enabled_skills lists", () => {
+  test("#when the layers intersect #then the empty restriction is preserved with a diagnostic", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": ["git"] } }`)
+    fixture.writeProject(`{ "[opencode]": { "enabled_skills": ["frontend"] } }`)
+    // when
+    const view = fixture.resolve()
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(view.enabled_skills).toEqual([])
+    expect(declaredState(view, "enabled_skills")).toBe("declared")
+    expect(resolved.configuredAllowlist).toEqual([])
+    expect(resolved.effectiveAllowlist).toEqual([])
+    expect(resolved.restricted).toBe(true)
+    expect(resolved.diagnostics.some((line) => line.includes("enabled_skills") && line.includes("empty after intersecting"))).toBe(true)
+  })
+})
+
+describe("#given an empty intersection and a later placement", () => {
+  test("#when a third layer names an allowed skill #then the empty restriction is not resurrected", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{
+      "[opencode]": { "enabled_skills": ["git"] },
+      "profiles": { "gabo": { "[opencode]": { "enabled_skills": ["git"] } } },
+    }`)
+    fixture.writeProject(`{ "[opencode]": { "enabled_skills": ["frontend"] } }`)
+    // when
+    const view = fixture.resolve({ OMO_PROFILE: "gabo" })
+    const resolved = resolveEnabled(fixture, { OMO_PROFILE: "gabo" })
+    // then
+    expect(view.enabled_skills).toEqual([])
+    expect(resolved.configuredAllowlist).toEqual([])
+    expect(resolved.effectiveAllowlist).toEqual([])
+    expect(resolved.restricted).toBe(true)
+  })
+})
+
+describe("#given an invalid enabled_skills value", () => {
+  test("#when the value is not an array #then no configured restriction applies but the ceiling still does", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": "git" } }`)
+    // when
+    const view = fixture.resolve()
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(view.enabled_skills).toBeUndefined()
+    expect(declaredState(view, "enabled_skills")).toBe("error")
+    expect(resolved.configuredAllowlist).toBeUndefined()
+    expect(resolved.restricted).toBe(false)
+    expect(resolved.effectiveAllowlist).toContain("frontend")
+    expect(resolved.effectiveAllowlist).not.toContain("dev-browser")
+    expect(resolved.diagnostics.some((line) => line.includes("enabled_skills") && line.includes("refused"))).toBe(true)
+  })
+})
+
+describe("#given an unreadable config chain", () => {
+  test("#when the only layer cannot be parsed #then no configured restriction applies and the ceiling still limits", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": ["git"]`)
+    // when
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(resolved.configuredAllowlist).toBeUndefined()
+    expect(resolved.restricted).toBe(false)
+    expect(resolved.effectiveAllowlist).toContain("git")
+    expect(resolved.effectiveAllowlist).not.toContain("watchdogvpn-session-start")
+    expect(resolved.diagnostics.some((line) => line.includes("enabled_skills") && line.includes("unreadable"))).toBe(true)
+  })
+
+  test("#when a readable restriction sits beside an unreadable layer #then the restriction is unconfirmed", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "enabled_skills": ["git"] } }`)
+    fixture.writeProject(`{ "[opencode]": `)
+    // when
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(resolved.configuredAllowlist).toBeUndefined()
+    expect(resolved.effectiveAllowlist).toContain("frontend")
+    expect(resolved.restricted).toBe(false)
+  })
+})
+
+describe("#given enabled_skills inside and outside the profile skillPolicy ceiling", () => {
+  test("#when the configured list mixes allowed, disabled, excluded and unknown names #then only the ceiling survives", () => {
+    // given
+    const fixture = makeFixture()
+    fixture.writeUser(`{
+      "[opencode]": {
+        "enabled_skills": ["git", "frontend", "hyperplan", "dev-browser", "ultimate-browsing", "watchdogvpn-session-start", "not-a-skill"],
+      },
+    }`)
+    // when
+    const resolved = resolveEnabled(fixture)
+    // then
+    expect(resolved.configuredAllowlist).toEqual([
+      "git", "frontend", "hyperplan", "dev-browser", "ultimate-browsing", "watchdogvpn-session-start", "not-a-skill",
+    ])
+    expect(resolved.effectiveAllowlist).toEqual(["git", "frontend", "hyperplan"])
+    expect(resolved.restricted).toBe(true)
+  })
+})
+
+describe("#given absence, [], invalid and unreadable enabled_skills", () => {
+  test("#when resolved #then none of them permits a skill outside the skillPolicy ceiling", () => {
+    const cases = [
+      { name: "absent", text: `{}` },
+      { name: "empty", text: `{ "[opencode]": { "enabled_skills": [] } }` },
+      { name: "invalid", text: `{ "[opencode]": { "enabled_skills": "git" } }` },
+      { name: "unreadable", text: `{ "[opencode]": { "enabled_skills": []` },
+    ]
+    for (const { name, text } of cases) {
+      // given
+      const fixture = makeFixture()
+      fixture.writeUser(text)
+      // when
+      const resolved = resolveEnabled(fixture)
+      // then
+      expect(resolved.configuredAllowlist, name).toBeUndefined()
+      expect(resolved.effectiveAllowlist, name).toContain("frontend")
+      expect(resolved.effectiveAllowlist, name).not.toContain("dev-browser")
+      expect(resolved.effectiveAllowlist, name).not.toContain("watchdogvpn-session-start")
+      expect(resolved.effectiveAllowlist, name).not.toContain("not-a-skill")
+      expect(resolved.restricted, name).toBe(false)
+    }
+  })
+})
+
+describe("#given an injected file system for the skillPolicy manifest", () => {
+  test("#when resolving #then the injected reader supplies the ceiling", () => {
+    // given
+    const virtualHome = resolve("/virtual-enabled-home")
+    const repoRoot = resolve("/virtual-enabled-repo")
+    const policyPath = join(repoRoot, "profiles", "gabo", "integration-manifest.json")
+    const userConfigPath = join(virtualHome, ".omo", "omo.jsonc")
+    const files = new Map([
+      [userConfigPath, `{ "[opencode]": { "enabled_skills": ["custom-allowed", "custom-blocked"] } }`],
+      [policyPath, JSON.stringify({ skillPolicy: { bundled: ["custom-allowed"], omoDisabled: ["custom-blocked"] } })],
+    ])
+    const fileSystem = {
+      existsSync: (path) => files.has(path),
+      readFileSync: (path) => {
+        if (!files.has(path)) throw new Error(`ENOENT: ${path}`)
+        return files.get(path)
+      },
+      lstatSync: () => ({ isSymbolicLink: () => false }),
+      realpathSync: (path) => path,
+    }
+    // when
+    const resolved = resolveNativeEnabledSkills({
+      manifest: { metadata: { global: { repoRoot } } },
+      directory: join(virtualHome, "project"),
+      env: { HOME: virtualHome, USERPROFILE: virtualHome },
+      fileSystem,
+    })
+    // then
+    expect(resolved.configuredAllowlist).toEqual(["custom-allowed", "custom-blocked"])
+    expect(resolved.effectiveAllowlist).toEqual(["custom-allowed"])
+    expect(resolved.restricted).toBe(true)
   })
 })
