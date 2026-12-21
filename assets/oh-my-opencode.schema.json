@@ -48,6 +48,12 @@
         "type": "string"
       }
     },
+    "enabled_skills": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "disabled_hooks": {
       "type": "array",
       "items": {

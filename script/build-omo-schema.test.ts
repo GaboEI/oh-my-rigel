@@ -189,4 +189,15 @@ describe("build-omo-schema-document", () => {
     // then
     expect(second).toBe(first)
   })
+
+  test("#given the versioned omo schema #when compared with the generated one #then they are byte-identical", async () => {
+    // given
+    const versioned = await Bun.file(new URL("../assets/omo.schema.json", import.meta.url)).text()
+    const generated = JSON.stringify(createOmoJsonSchema(), null, 2)
+    const trimTrailingNewline = (text: string) => text.replace(/\n+$/, "")
+
+    // then
+    expect(trimTrailingNewline(versioned)).toBe(trimTrailingNewline(generated))
+  })
+
 })
