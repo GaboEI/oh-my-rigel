@@ -57,7 +57,53 @@ export function buildAuthorizationUrl(authorizationEndpoint, { clientId, redirec
 
 // Subscribe-first callback waiter: the server listens BEFORE the browser opens,
 // so a fast redirect can never be lost.
-function createCallbackWaiter(port, redirectPath, timeoutMs = CALLBACK_TIMEOUT_MS) {
+const CALLBACK_RESPONSE_HEADERS = Object.freeze({
+  "content-type": "text/plain; charset=utf-8",
+  "x-content-type-options": "nosniff",
+})
+
+function respondCallback(response, status, body) {
+  response.writeHead(status, CALLBACK_RESPONSE_HEADERS)
+  response.end(`${body}\n`)
+}
+
+// RFC 9207 issuer comparison: exact match after normalizing at most one
+// trailing slash, which authorization servers commonly add to their issuer.
+function normalizeIssuer(value) {
+  if (typeof value !== "string") return ""
+  return value.endsWith("/") ? value.slice(0, -1) : value
+}
+
+function validateAuthorizationResponseIssuer({ iss, expectedIssuer, issParameterSupported }) {
+  const expected = normalizeIssuer(expectedIssuer)
+  if (iss !== undefined) {
+    if (!expected || normalizeIssuer(iss) !== expected) {
+      return {
+        ok: false,
+        reason: "issuer_mismatch",
+        message: `OAuth issuer mismatch: expected ${expectedIssuer ?? "(none)"}, received ${iss}`,
+      }
+    }
+    return { ok: true }
+  }
+  if (issParameterSupported === true) {
+    return {
+      ok: false,
+      reason: "issuer_missing",
+      message: "OAuth issuer parameter (iss) is missing but the authorization server metadata declares it supported",
+    }
+  }
+  return { ok: true }
+}
+
+function createIssuerError(reason, message) {
+  const error = new Error(message)
+  error.code = `oauth_${reason}`
+  error.reason = reason
+  return error
+}
+
+function createCallbackWaiter(port, redirectPath, { timeoutMs = CALLBACK_TIMEOUT_MS, expectedIssuer, issParameterSupported = false } = {}) {
   let settle
   const promise = new Promise((resolve, reject) => { settle = { resolve, reject } })
   const timeout = setTimeout(() => {
@@ -66,30 +112,41 @@ function createCallbackWaiter(port, redirectPath, timeoutMs = CALLBACK_TIMEOUT_M
   }, timeoutMs)
   const server = createServer((request, response) => {
     const requestUrl = new URL(request.url ?? "/", `http://localhost:${port}`)
-    if (requestUrl.pathname !== redirectPath && requestUrl.pathname !== "/") {
-      response.writeHead(404)
-      response.end()
+    if (requestUrl.pathname !== redirectPath) {
+      respondCallback(response, 404, "Not found")
       return
     }
     const code = requestUrl.searchParams.get("code")
     const state = requestUrl.searchParams.get("state")
     const error = requestUrl.searchParams.get("error")
+    const issValues = requestUrl.searchParams.getAll("iss")
+    const iss = issValues.length === 0 ? undefined : issValues[0]
+    const issuerCheck = issValues.length > 1
+      ? {
+          ok: false,
+          reason: "issuer_ambiguous",
+          message: "OAuth issuer parameter (iss) is ambiguous: multiple values received",
+        }
+      : validateAuthorizationResponseIssuer({ iss, expectedIssuer, issParameterSupported })
+    if (!issuerCheck.ok) {
+      respondCallback(response, 400, issuerCheck.message)
+      close()
+      settle.reject(createIssuerError(issuerCheck.reason, issuerCheck.message))
+      return
+    }
     if (error) {
-      response.writeHead(400, { "content-type": "text/html" })
-      response.end("<html><body><h1>Authorization failed</h1></body></html>")
+      respondCallback(response, 400, "Authorization failed")
       close()
       settle.reject(new Error(`OAuth authorization failed: ${error}`))
       return
     }
     if (!code || !state) {
-      response.writeHead(400, { "content-type": "text/html" })
-      response.end("<html><body><h1>Missing code or state</h1></body></html>")
+      respondCallback(response, 400, "Missing code or state")
       return
     }
-    response.writeHead(200, { "content-type": "text/html" })
-    response.end("<html><body><h1>Authorization successful. You can close this tab.</h1></body></html>")
+    respondCallback(response, 200, "Authorization successful. You can close this tab.")
     close()
-    settle.resolve({ code, state })
+    settle.resolve({ code, state, iss })
   })
   function close() {
     if (timeout) clearTimeout(timeout)
@@ -163,7 +220,16 @@ async function fetchAuthorizationServerMetadata(issuer, fetchImpl) {
       if (typeof authorizationEndpoint !== "string" || typeof tokenEndpoint !== "string") {
         throw new Error("OAuth authorization server metadata missing endpoints")
       }
+      const declaredIssuer = metadata.json.issuer
+      if (declaredIssuer !== undefined && typeof declaredIssuer !== "string") {
+        throw new Error("OAuth authorization server metadata issuer is not a string")
+      }
+      if (typeof declaredIssuer === "string" && normalizeIssuer(declaredIssuer) !== normalizeIssuer(issuer)) {
+        throw new Error("OAuth authorization server metadata issuer does not match the discovered issuer")
+      }
       return {
+        issuer: typeof declaredIssuer === "string" && declaredIssuer ? declaredIssuer : issuer,
+        authorizationResponseIssParameterSupported: metadata.json.authorization_response_iss_parameter_supported === true,
         authorizationEndpoint,
         tokenEndpoint,
         registrationEndpoint: typeof metadata.json.registration_endpoint === "string" ? metadata.json.registration_endpoint : undefined,
@@ -179,12 +245,15 @@ async function fetchAuthorizationServerMetadata(issuer, fetchImpl) {
 }
 
 // RFC 7591 dynamic client registration.
-async function registerClient(registrationEndpoint, { serverUrl, scopes, fetchImpl }) {
+async function registerClient(registrationEndpoint, { redirectUri, scopes, fetchImpl }) {
+  if (typeof redirectUri !== "string" || !redirectUri) {
+    throw new Error("OAuth dynamic client registration requires a redirect URI")
+  }
   const registration = await fetchJson(fetchImpl, registrationEndpoint, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      redirect_uris: ["http://localhost/callback"],
+      redirect_uris: [redirectUri],
       client_name: "oh-my-rigel",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
@@ -401,23 +470,35 @@ export function createNativeOAuthProvider({
     return cachedMetadata
   }
 
-  async function ensureClientCredentials(metadata) {
-    if (clientCredentials) return clientCredentials
+  async function ensureClientCredentials(metadata, redirectUri) {
+    if (clientCredentials) {
+      if (!clientCredentials.dynamic || redirectUri === undefined || clientCredentials.redirectUri === redirectUri) {
+        return clientCredentials
+      }
+    }
     if (!metadata.registrationEndpoint) {
       throw new Error(`OAuth server ${serverUrl} has no registration endpoint and no static clientId is configured`)
     }
-    clientCredentials = await registerClient(metadata.registrationEndpoint, { serverUrl, scopes: currentScopes, fetchImpl })
+    const effectiveRedirectUri = typeof redirectUri === "string" && redirectUri
+      ? redirectUri
+      : `http://localhost:${Number.isInteger(callbackPort) && callbackPort > 0 ? callbackPort : await findAvailablePort()}${callbackRedirectPath}`
+    const registered = await registerClient(metadata.registrationEndpoint, {
+      redirectUri: effectiveRedirectUri,
+      scopes: currentScopes,
+      fetchImpl,
+    })
+    clientCredentials = { ...registered, dynamic: true, redirectUri: effectiveRedirectUri }
     return clientCredentials
   }
 
   async function login() {
     const metadata = await ensureMetadata()
-    const credentials = await ensureClientCredentials(metadata)
+    const port = Number.isInteger(callbackPort) && callbackPort > 0 ? callbackPort : await findAvailablePort()
+    const redirectUri = `http://localhost:${port}${callbackRedirectPath}`
+    const credentials = await ensureClientCredentials(metadata, redirectUri)
     const verifier = generateCodeVerifier()
     const challenge = generateCodeChallenge(verifier)
     const state = randomBytes(16).toString("hex")
-    const port = Number.isInteger(callbackPort) && callbackPort > 0 ? callbackPort : await findAvailablePort()
-    const redirectUri = `http://localhost:${port}${callbackRedirectPath}`
     const authorizationUrl = buildAuthorizationUrl(metadata.authorizationEndpoint, {
       clientId: credentials.clientId,
       redirectUri,
@@ -428,11 +509,21 @@ export function createNativeOAuthProvider({
     })
     // Subscribe first: the callback server listens BEFORE the browser opens,
     // so a fast redirect can never be lost.
-    const callback = createCallbackWaiter(port, callbackRedirectPath, callbackTimeoutMs)
+    const callback = createCallbackWaiter(port, callbackRedirectPath, {
+      timeoutMs: callbackTimeoutMs,
+      expectedIssuer: metadata.issuer,
+      issParameterSupported: metadata.authorizationResponseIssParameterSupported === true,
+    })
     openBrowser?.(authorizationUrl)
     try {
       const result = await callback.promise
       if (result.state !== state) throw new Error("OAuth state parameter mismatch")
+      const issuerCheck = validateAuthorizationResponseIssuer({
+        iss: result.iss,
+        expectedIssuer: metadata.issuer,
+        issParameterSupported: metadata.authorizationResponseIssParameterSupported === true,
+      })
+      if (!issuerCheck.ok) throw createIssuerError(issuerCheck.reason, issuerCheck.message)
       const tokenData = await exchangeToken(metadata.tokenEndpoint, {
         grant_type: "authorization_code",
         code: result.code,

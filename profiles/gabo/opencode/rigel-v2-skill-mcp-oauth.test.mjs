@@ -39,9 +39,9 @@ function discoveryFetch(overrides = {}) {
       const url = typeof input === "string" ? input : input.toString()
       seen.push({ url, init })
       if (url.endsWith("/.well-known/oauth-protected-resource")) {
-        return jsonResponse({ authorization_servers: ["https://auth.example.com"] }, overrides.prmStatus ?? 200)
+        return jsonResponse({ authorization_servers: overrides.authorizationServers ?? ["https://auth.example.com"] }, overrides.prmStatus ?? 200)
       }
-      if (url.endsWith("/.well-known/oauth-authorization-server")) return jsonResponse(METADATA)
+      if (url.endsWith("/.well-known/oauth-authorization-server")) return jsonResponse(overrides.metadata ?? METADATA)
       if (url === METADATA.registration_endpoint) {
         if (overrides.registrationStatus) return jsonResponse({ error: "invalid_client_metadata" }, overrides.registrationStatus)
         return jsonResponse({ client_id: "dynamic-client", client_secret: "dynamic-secret" })
@@ -66,18 +66,29 @@ function callbackOrigin(authorizationUrl) {
   return new URL(url.searchParams.get("redirect_uri")).origin
 }
 
-function driveCallbackWith(authorizationUrl, { code = "the-code", state } = {}) {
-  const issued = new URL(authorizationUrl).searchParams.get("state")
-  const effectiveState = state ?? issued
-  return fetch(`${callbackOrigin(authorizationUrl)}/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(effectiveState)}`)
+function callbackUrlWith(authorizationUrl, { code = "the-code", state, iss } = {}) {
+  const authUrl = new URL(authorizationUrl)
+  const issued = authUrl.searchParams.get("state")
+  const url = new URL(authUrl.searchParams.get("redirect_uri"))
+  url.searchParams.set("code", code)
+  url.searchParams.set("state", state ?? issued)
+  if (iss !== undefined) url.searchParams.set("iss", iss)
+  return url
+}
+
+function driveCallbackWith(authorizationUrl, options = {}) {
+  return fetch(callbackUrlWith(authorizationUrl, options))
 }
 
 function driveCallback(authorizationUrl) {
   return driveCallbackWith(authorizationUrl)
 }
 
-function driveCallbackError(authorizationUrl, error = "access_denied") {
-  return fetch(`${callbackOrigin(authorizationUrl)}/callback?error=${encodeURIComponent(error)}`)
+function driveCallbackError(authorizationUrl, error = "access_denied", { iss } = {}) {
+  const url = new URL(new URL(authorizationUrl).searchParams.get("redirect_uri"))
+  url.searchParams.set("error", error)
+  if (iss !== undefined) url.searchParams.set("iss", iss)
+  return fetch(url)
 }
 
 describe("oauth primitives", () => {
@@ -333,6 +344,533 @@ describe("native OAuth provider", () => {
     })
     // when / then
     await expect(provider.login()).rejects.toThrow("OAuth authorization failed: access_denied")
+    expect(provider.tokens()).toBeNull()
+    expect(storage.map.size).toBe(0)
+  })
+
+  test("callback answers only on the registered path and every response is plain text with nosniff", async () => {
+    // given: the callback server is waiting on /callback, not /
+    const { fetchImpl } = discoveryFetch()
+    let exchange
+    let successResponse
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      openBrowser: (authorizationUrl) => {
+        const redirect = new URL(new URL(authorizationUrl).searchParams.get("redirect_uri"))
+        exchange = (async () => {
+          const root = await fetch(`${redirect.origin}/`)
+          const rootResult = {
+            status: root.status,
+            contentType: root.headers.get("content-type"),
+            nosniff: root.headers.get("x-content-type-options"),
+          }
+          await root.text()
+          const nested = await fetch(`${redirect.origin}${redirect.pathname}/extra`)
+          const nestedStatus = nested.status
+          await nested.text()
+          const success = await fetch(callbackUrlWith(authorizationUrl))
+          successResponse = {
+            status: success.status,
+            contentType: success.headers.get("content-type"),
+            nosniff: success.headers.get("x-content-type-options"),
+            body: await success.text(),
+          }
+          return { rootResult, nestedStatus }
+        })()
+      },
+    })
+    // when
+    await provider.login()
+    const { rootResult, nestedStatus } = await exchange
+    // then
+    expect(rootResult).toEqual({ status: 404, contentType: "text/plain; charset=utf-8", nosniff: "nosniff" })
+    expect(nestedStatus).toBe(404)
+    expect(successResponse.status).toBe(200)
+    expect(successResponse.contentType).toBe("text/plain; charset=utf-8")
+    expect(successResponse.nosniff).toBe("nosniff")
+    expect(successResponse.body).not.toContain("<html")
+  })
+
+  test("registration, authorization, token exchange and listener share the exact redirect_uri and PKCE S256", async () => {
+    // given: dynamic registration with a port chosen before registration
+    const storage = memoryStorage()
+    const { fetchImpl, seen } = discoveryFetch()
+    let authParams
+    let callbackResult
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      scopes: ["mcp:read"],
+      fetchImpl,
+      storage,
+      openBrowser: (authorizationUrl) => {
+        const auth = new URL(authorizationUrl)
+        authParams = {
+          redirectUri: auth.searchParams.get("redirect_uri"),
+          state: auth.searchParams.get("state"),
+          codeChallenge: auth.searchParams.get("code_challenge"),
+          method: auth.searchParams.get("code_challenge_method"),
+          clientId: auth.searchParams.get("client_id"),
+        }
+        callbackResult = (async () => {
+          const callbackUrl = callbackUrlWith(authorizationUrl)
+          callbackUrl.hostname = "127.0.0.1"
+          const response = await fetch(callbackUrl)
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            nosniff: response.headers.get("x-content-type-options"),
+          }
+        })()
+      },
+    })
+    // when
+    await provider.login()
+    const callback = await callbackResult
+    // then: listener bound to 127.0.0.1 on the registered port and path
+    expect(callback).toEqual({ status: 200, contentType: "text/plain; charset=utf-8", nosniff: "nosniff" })
+    const redirectUrl = new URL(authParams.redirectUri)
+    expect(redirectUrl.hostname).toBe("localhost")
+    expect(Number(redirectUrl.port)).toBeGreaterThan(0)
+    expect(redirectUrl.pathname).toBe("/callback")
+    expect(authParams.redirectUri).not.toBe("http://localhost/callback")
+    // registration used the exact redirect_uri
+    const registration = seen.find((entry) => entry.url === METADATA.registration_endpoint)
+    expect(registration).toBeDefined()
+    expect(JSON.parse(registration.init.body).redirect_uris).toEqual([authParams.redirectUri])
+    // authorization kept PKCE S256 and a random state
+    expect(authParams.method).toBe("S256")
+    expect(authParams.codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(authParams.state).toMatch(/^[0-9a-f]{32}$/)
+    expect(authParams.clientId).toBe("dynamic-client")
+    // token exchange used the same redirect_uri and the verifier behind the challenge
+    const tokenCall = seen.find((entry) => entry.url === METADATA.token_endpoint)
+    expect(tokenCall).toBeDefined()
+    const tokenForm = new URLSearchParams(tokenCall.init.body)
+    expect(tokenForm.get("grant_type")).toBe("authorization_code")
+    expect(tokenForm.get("redirect_uri")).toBe(authParams.redirectUri)
+    expect(tokenForm.get("client_id")).toBe("dynamic-client")
+    expect(tokenForm.get("state")).toBeNull()
+    expect(generateCodeChallenge(tokenForm.get("code_verifier"))).toBe(authParams.codeChallenge)
+  })
+
+  test("a matching iss is accepted when metadata declares issuer support", async () => {
+    // given: metadata issuer has a trailing slash while the callback iss does not
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com/",
+      authorization_response_iss_parameter_supported: true,
+    }
+    const { fetchImpl, seen } = discoveryFetch({ metadata })
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      openBrowser: (authorizationUrl) => {
+        void driveCallbackWith(authorizationUrl, { iss: "https://auth.example.com" })
+      },
+    })
+    // when
+    const tokenData = await provider.login()
+    // then
+    expect(tokenData.accessToken).toBe("access-1")
+    expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(true)
+  })
+
+  test("an iss mismatch is rejected without a token exchange and with hardened response headers", async () => {
+    // given: metadata expects auth.example.com but the callback claims another issuer
+    const storage = memoryStorage()
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com",
+      authorization_response_iss_parameter_supported: true,
+    }
+    const { fetchImpl, seen } = discoveryFetch({ metadata })
+    let callbackResponse
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      storage,
+      openBrowser: (authorizationUrl) => {
+        callbackResponse = (async () => {
+          const response = await driveCallbackWith(authorizationUrl, { iss: "https://evil.example.com" })
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            nosniff: response.headers.get("x-content-type-options"),
+            body: await response.text(),
+          }
+        })()
+      },
+    })
+    // when
+    let error
+    try {
+      await provider.login()
+    } catch (caught) {
+      error = caught
+    }
+    const callback = await callbackResponse
+    // then
+    expect(error).toBeInstanceOf(Error)
+    expect(error.reason).toBe("issuer_mismatch")
+    expect(error.code).toBe("oauth_issuer_mismatch")
+    expect(error.message).toContain("OAuth issuer mismatch")
+    expect(callback.status).toBe(400)
+    expect(callback.contentType).toBe("text/plain; charset=utf-8")
+    expect(callback.nosniff).toBe("nosniff")
+    expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+    expect(provider.tokens()).toBeNull()
+    expect(storage.map.size).toBe(0)
+  })
+
+  test("a missing iss is rejected when metadata declares iss support, without a token exchange", async () => {
+    // given: metadata requires the iss parameter but the callback omits it
+    const storage = memoryStorage()
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com",
+      authorization_response_iss_parameter_supported: true,
+    }
+    const { fetchImpl, seen } = discoveryFetch({ metadata })
+    let callbackResponse
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      storage,
+      openBrowser: (authorizationUrl) => {
+        callbackResponse = (async () => {
+          const response = await driveCallbackWith(authorizationUrl)
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            nosniff: response.headers.get("x-content-type-options"),
+            body: await response.text(),
+          }
+        })()
+      },
+    })
+    // when
+    let error
+    try {
+      await provider.login()
+    } catch (caught) {
+      error = caught
+    }
+    const callback = await callbackResponse
+    // then
+    expect(error).toBeInstanceOf(Error)
+    expect(error.reason).toBe("issuer_missing")
+    expect(error.code).toBe("oauth_issuer_missing")
+    expect(error.message).toContain("issuer parameter (iss) is missing")
+    expect(callback.status).toBe(400)
+    expect(callback.contentType).toBe("text/plain; charset=utf-8")
+    expect(callback.nosniff).toBe("nosniff")
+    expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+    expect(provider.tokens()).toBeNull()
+    expect(storage.map.size).toBe(0)
+  })
+
+  test("legacy discovery without issuer metadata validates iss against the PRM issuer", async () => {
+    // given: metadata has no issuer; PRM discovers https://auth.example.com
+    const metadata = { ...METADATA }
+    {
+      const { fetchImpl, seen } = discoveryFetch({ metadata })
+      const provider = createNativeOAuthProvider({
+        serverUrl: "https://mcp.example.com",
+        clientId: "static-client",
+        fetchImpl,
+        openBrowser: (authorizationUrl) => { void driveCallbackWith(authorizationUrl, { iss: "https://auth.example.com" }) },
+      })
+      const tokenData = await provider.login()
+      expect(tokenData.accessToken).toBe("access-1")
+      expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(true)
+    }
+    {
+      const storage = memoryStorage()
+      const { fetchImpl, seen } = discoveryFetch({ metadata })
+      const provider = createNativeOAuthProvider({
+        serverUrl: "https://mcp.example.com",
+        clientId: "static-client",
+        fetchImpl,
+        storage,
+        openBrowser: (authorizationUrl) => { void driveCallbackWith(authorizationUrl, { iss: "https://evil.example.com" }) },
+      })
+      let error
+      try {
+        await provider.login()
+      } catch (caught) {
+        error = caught
+      }
+      expect(error?.reason).toBe("issuer_mismatch")
+      expect(error?.code).toBe("oauth_issuer_mismatch")
+      expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+      expect(provider.tokens()).toBeNull()
+      expect(storage.map.size).toBe(0)
+    }
+  })
+
+  test("legacy discovery without issuer metadata accepts a missing iss only when support is not declared", async () => {
+    // given: metadata has no issuer and no iss-support flag
+    const metadata = { ...METADATA }
+    {
+      const { fetchImpl, seen } = discoveryFetch({ metadata })
+      const provider = createNativeOAuthProvider({
+        serverUrl: "https://mcp.example.com",
+        clientId: "static-client",
+        fetchImpl,
+        openBrowser: (authorizationUrl) => { void driveCallbackWith(authorizationUrl) },
+      })
+      const tokenData = await provider.login()
+      expect(tokenData.accessToken).toBe("access-1")
+      expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(true)
+    }
+    {
+      const storage = memoryStorage()
+      const { fetchImpl, seen } = discoveryFetch({
+        metadata: { ...METADATA, authorization_response_iss_parameter_supported: true },
+      })
+      const provider = createNativeOAuthProvider({
+        serverUrl: "https://mcp.example.com",
+        clientId: "static-client",
+        fetchImpl,
+        storage,
+        openBrowser: (authorizationUrl) => { void driveCallbackWith(authorizationUrl) },
+      })
+      let error
+      try {
+        await provider.login()
+      } catch (caught) {
+        error = caught
+      }
+      expect(error?.reason).toBe("issuer_missing")
+      expect(error?.code).toBe("oauth_issuer_missing")
+      expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+      expect(provider.tokens()).toBeNull()
+      expect(storage.map.size).toBe(0)
+    }
+  })
+
+  test("authorization server metadata issuer must match the discovered issuer", async () => {
+    // given: metadata claims a different issuer than the one discovered from the resource
+    const fetchImpl = async (input) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url === "https://mcp.example.com/.well-known/oauth-protected-resource") {
+        return new Response("no", { status: 404 })
+      }
+      if (url === "https://mcp.example.com/.well-known/oauth-authorization-server") {
+        return jsonResponse({ ...METADATA, issuer: "https://other.example.com" })
+      }
+      return new Response("no", { status: 404 })
+    }
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      openBrowser: () => { throw new Error("browser must not open when discovery rejects metadata") },
+    })
+    // when / then
+    await expect(provider.login()).rejects.toThrow("issuer does not match the discovered issuer")
+    expect(provider.tokens()).toBeNull()
+  })
+
+  test("only one optional trailing slash is normalized for iss and metadata issuer", async () => {
+    // given: expected issuer has one trailing slash; the callback iss has two
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com/tenant",
+      authorization_response_iss_parameter_supported: true,
+    }
+    {
+      const storage = memoryStorage()
+      const { fetchImpl, seen } = discoveryFetch({ metadata, authorizationServers: ["https://auth.example.com/tenant"] })
+      let callbackResponse
+      const provider = createNativeOAuthProvider({
+        serverUrl: "https://mcp.example.com",
+        clientId: "static-client",
+        fetchImpl,
+        storage,
+        openBrowser: (authorizationUrl) => {
+          callbackResponse = (async () => {
+            const response = await driveCallbackWith(authorizationUrl, { iss: "https://auth.example.com/tenant//" })
+            return {
+              status: response.status,
+              contentType: response.headers.get("content-type"),
+              nosniff: response.headers.get("x-content-type-options"),
+            }
+          })()
+        },
+      })
+      let error
+      try {
+        await provider.login()
+      } catch (caught) {
+        error = caught
+      }
+      const callback = await callbackResponse
+      expect(error?.reason).toBe("issuer_mismatch")
+      expect(error?.code).toBe("oauth_issuer_mismatch")
+      expect(callback.status).toBe(400)
+      expect(callback.contentType).toBe("text/plain; charset=utf-8")
+      expect(callback.nosniff).toBe("nosniff")
+      expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+      expect(provider.tokens()).toBeNull()
+      expect(storage.map.size).toBe(0)
+    }
+    {
+      // metadata issuer with two trailing slashes against one discovered slash
+      const { fetchImpl } = discoveryFetch({
+        metadata: { ...METADATA, issuer: "https://auth.example.com/tenant//" },
+        authorizationServers: ["https://auth.example.com/tenant"],
+      })
+      const provider = createNativeOAuthProvider({
+        serverUrl: "https://mcp.example.com",
+        clientId: "static-client",
+        fetchImpl,
+        openBrowser: () => { throw new Error("browser must not open when metadata issuer mismatches") },
+      })
+      await expect(provider.login()).rejects.toThrow("issuer does not match the discovered issuer")
+    }
+  })
+
+  test("an error callback with a mismatched iss is rejected with oauth_issuer_mismatch and no token", async () => {
+    // given: error=access_denied plus an iss that does not match metadata
+    const storage = memoryStorage()
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com",
+      authorization_response_iss_parameter_supported: true,
+    }
+    const { fetchImpl, seen } = discoveryFetch({ metadata })
+    let callbackResponse
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      storage,
+      openBrowser: (authorizationUrl) => {
+        callbackResponse = (async () => {
+          const response = await driveCallbackError(authorizationUrl, "access_denied", { iss: "https://evil.example.com" })
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            nosniff: response.headers.get("x-content-type-options"),
+          }
+        })()
+      },
+    })
+    // when
+    let error
+    try {
+      await provider.login()
+    } catch (caught) {
+      error = caught
+    }
+    const callback = await callbackResponse
+    // then
+    expect(error?.reason).toBe("issuer_mismatch")
+    expect(error?.code).toBe("oauth_issuer_mismatch")
+    expect(callback.status).toBe(400)
+    expect(callback.contentType).toBe("text/plain; charset=utf-8")
+    expect(callback.nosniff).toBe("nosniff")
+    expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+    expect(provider.tokens()).toBeNull()
+    expect(storage.map.size).toBe(0)
+  })
+
+  test("an error callback without iss is rejected with oauth_issuer_missing when metadata declares support", async () => {
+    // given: error=access_denied and no iss while metadata requires it
+    const storage = memoryStorage()
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com",
+      authorization_response_iss_parameter_supported: true,
+    }
+    const { fetchImpl, seen } = discoveryFetch({ metadata })
+    let callbackResponse
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      storage,
+      openBrowser: (authorizationUrl) => {
+        callbackResponse = (async () => {
+          const response = await driveCallbackError(authorizationUrl, "access_denied")
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            nosniff: response.headers.get("x-content-type-options"),
+          }
+        })()
+      },
+    })
+    // when
+    let error
+    try {
+      await provider.login()
+    } catch (caught) {
+      error = caught
+    }
+    const callback = await callbackResponse
+    // then
+    expect(error?.reason).toBe("issuer_missing")
+    expect(error?.code).toBe("oauth_issuer_missing")
+    expect(callback.status).toBe(400)
+    expect(callback.contentType).toBe("text/plain; charset=utf-8")
+    expect(callback.nosniff).toBe("nosniff")
+    expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
+    expect(provider.tokens()).toBeNull()
+    expect(storage.map.size).toBe(0)
+  })
+
+  test("duplicate iss parameters are rejected with oauth_issuer_ambiguous before token exchange", async () => {
+    // given: the callback carries two iss parameters
+    const storage = memoryStorage()
+    const metadata = {
+      ...METADATA,
+      issuer: "https://auth.example.com",
+      authorization_response_iss_parameter_supported: true,
+    }
+    const { fetchImpl, seen } = discoveryFetch({ metadata })
+    let callbackResponse
+    const provider = createNativeOAuthProvider({
+      serverUrl: "https://mcp.example.com",
+      clientId: "static-client",
+      fetchImpl,
+      storage,
+      openBrowser: (authorizationUrl) => {
+        callbackResponse = (async () => {
+          const callbackUrl = callbackUrlWith(authorizationUrl)
+          callbackUrl.searchParams.append("iss", "https://auth.example.com")
+          callbackUrl.searchParams.append("iss", "https://auth.example.com")
+          const response = await fetch(callbackUrl)
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            nosniff: response.headers.get("x-content-type-options"),
+          }
+        })()
+      },
+    })
+    // when
+    let error
+    try {
+      await provider.login()
+    } catch (caught) {
+      error = caught
+    }
+    const callback = await callbackResponse
+    // then
+    expect(error?.reason).toBe("issuer_ambiguous")
+    expect(error?.code).toBe("oauth_issuer_ambiguous")
+    expect(error?.message).toContain("ambiguous")
+    expect(callback.status).toBe(400)
+    expect(callback.contentType).toBe("text/plain; charset=utf-8")
+    expect(callback.nosniff).toBe("nosniff")
+    expect(seen.some((entry) => entry.url === METADATA.token_endpoint)).toBe(false)
     expect(provider.tokens()).toBeNull()
     expect(storage.map.size).toBe(0)
   })
