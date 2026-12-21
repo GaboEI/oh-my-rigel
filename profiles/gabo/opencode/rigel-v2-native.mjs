@@ -17,7 +17,7 @@ import {
   mergeCategories,
   resolveCategoryFromClients,
 } from "./rigel-v2-native-categories.mjs"
-import { agentOverrideChain, agentOverrideFor, filterExcludedModelRungs, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain } from "./rigel-v2-native-explicit-chain.mjs"
+import { agentOverrideChain, agentOverrideFor, filterExcludedModelRungs, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain, resolveExplicitPinForDelegation } from "./rigel-v2-native-explicit-chain.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { createNativeNoSisyphusGptEnforcement } from "./rigel-v2-native-no-sisyphus-gpt.mjs"
 import { isHephaestusAgentId } from "./rigel-v2-native-hephaestus.mjs"
@@ -27,7 +27,7 @@ import { homedir } from "node:os"
 import { randomUUID } from "node:crypto"
 import { createNativeContextHook, createNativeModelRequestHook } from "./rigel-v2-native-prompt.mjs"
 import { readSisyphusPromptPlan, SISYPHUS_PROMPT_RECEIPT } from "./rigel-v2-native-sisyphus-prompt.mjs"
-import { categoryChain, modelKey, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
+import { categoryChain, distributeModels, modelKey, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
 import { createDirectoryInstructionStore } from "./rigel-v2-directory-instructions.mjs"
 import { createNativeToolResultReminders } from "./rigel-v2-native-reminders.mjs"
 import { applyNativeRecoveryReminder } from "./rigel-v2-native-recovery.mjs"
@@ -716,6 +716,9 @@ export default {
     const excludeModels = liveOverridesSource.state === "loaded" && Array.isArray(liveOverridesSource.exclude_models)
       ? liveOverridesSource.exclude_models.filter((entry) => typeof entry === "string")
       : []
+    const modelsDistribution = liveOverridesSource.state === "loaded" && liveOverridesSource.models_distribution === "round_robin"
+      ? "round_robin"
+      : "sequential"
     const agentOverrides = resolveAuthoritativeAgentOverrides({ live: liveOverridesSource })
     // Category JSON routing: the live `~/.omo/omo.jsonc` is the SINGLE runtime
     // truth for categories. When it is loaded its `categories` block is
@@ -1045,15 +1048,29 @@ export default {
       const pin = typeof userConfig?.model === "string" && userConfig.model.trim() ? userConfig.model.trim() : undefined
       const hasModels = Array.isArray(userConfig?.models) && userConfig.models.length > 0
       const fallbacks = Array.isArray(userConfig?.fallback_models) ? userConfig.fallback_models : []
+      const categoryDistribution = userConfig?.models_distribution === "sequential" || userConfig?.models_distribution === "round_robin"
+        ? userConfig.models_distribution
+        : modelsDistribution
+      let effectiveUserCategories = userCategories
+      if (categoryDistribution === "round_robin" && hasModels) {
+        effectiveUserCategories = {
+          ...(userCategories && typeof userCategories === "object" ? userCategories : {}),
+          [name]: {
+            ...userConfig,
+            models: distributeModels(`category:${name}`, userConfig.models, "round_robin"),
+          },
+        }
+      }
+      const effectiveConfig = effectiveUserCategories && typeof effectiveUserCategories === "object" ? effectiveUserCategories[name] : undefined
       if (pin !== undefined && !hasModels && fallbacks.length > 0 && isExcludedModel(modelSelector(pin), excludeModels)) {
         const transformed = {
-          ...(userCategories && typeof userCategories === "object" ? userCategories : {}),
-          [name]: { ...userConfig, model: undefined, models: fallbacks },
+          ...(effectiveUserCategories && typeof effectiveUserCategories === "object" ? effectiveUserCategories : {}),
+          [name]: { ...effectiveConfig, model: undefined, models: fallbacks },
         }
         const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: transformed })
         return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels) }
       }
-      const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories })
+      const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: effectiveUserCategories })
       return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels) }
     }
     // The model a DELEGATED CHILD starts on. A category delegation uses the
@@ -1064,8 +1081,33 @@ export default {
     // configured but unreachable chain keeps its head and fails AS CONFIGURED,
     // never silently on the global. The manifest is never consulted for models.
     const resolveDelegationModel = async (category, agent, requestedModel) => {
-      if (requestedModel !== undefined && requestedModel !== null && requestedModel !== "" && !isModelExcluded(requestedModel, excludeModels)) {
-        return requestedModel
+      const isCategoryTarget = typeof category?.name === "string" && category.name.length > 0
+      const target = isCategoryTarget ? `category:${category.name}` : `agent:${agent?.id ?? agent?.name ?? ""}`
+      const override = agentOverrideFor(agentOverrides, agent?.id ?? agent?.name)
+      const configuredCategory = isCategoryTarget && userCategories && typeof userCategories === "object"
+        ? userCategories[category.name]
+        : undefined
+      const configuredDistribution = isCategoryTarget
+        ? configuredCategory?.models_distribution
+        : override?.models_distribution
+      const distribution = configuredDistribution === "sequential" || configuredDistribution === "round_robin"
+        ? configuredDistribution
+        : modelsDistribution
+      if (requestedModel !== undefined && requestedModel !== null && requestedModel !== "") {
+        const pin = resolveExplicitPinForDelegation({
+          pin: requestedModel,
+          availableModels: await readAvailableModels(),
+          excludeModels,
+          defaultRoute: category?.model ?? override?.model,
+          agent,
+          ...(isCategoryTarget ? { builtin: false } : {}),
+        })
+        if (pin.kind === "error") {
+          const error = new Error(pin.message)
+          error.code = pin.code
+          throw error
+        }
+        return pin.model
       }
       if (category?.model) {
         if (!isModelExcluded(category.model, excludeModels)) return category.model
@@ -1073,11 +1115,10 @@ export default {
         const chain = Array.isArray(category.fallbackChain) && category.fallbackChain.length > 0
           ? category.fallbackChain
           : (categoryChain(category.name) ?? [])
-        const next = resolveFallbackModel({ chain, availableModels, excludeModels })
+        const next = resolveFallbackModel({ chain, availableModels, excludeModels, distribution, target })
         if (next) return next
       }
-      const override = agentOverrideFor(agentOverrides, agent?.id ?? agent?.name)
-      return resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels)
+      return resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels, { distribution, target })
     }
     // Upstream 5a9bb74a4: the EFFECTIVE chain for a session. An explicit user
     // model (category or agent) yields ONLY the user's `fallback_models` (empty

@@ -1,6 +1,7 @@
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { DEFAULT_PROJECT_KEY, teamRecordKey, teamRecordsPrefix } from "../rigel-v2-team-project-scope.mjs"
+import { isBuiltinDelegationAgent, resolveExplicitPinForDelegation } from "../rigel-v2-native-explicit-chain.mjs"
 
 const TEAM_TOOL_DESCRIPTIONS = Object.freeze({
   // The tool description is the only text the model is guaranteed to see, so the
@@ -228,6 +229,13 @@ function assertSpawnableMembers(members) {
     }
     if (typeof member.prompt !== "string" || !member.prompt) {
       throw new Error(`member "${member.name}" needs a non-empty prompt describing its assignment. Call: ${TEAM_CREATE_CALL}`)
+    }
+    // Preflight before the transactional wrapper: a built-in agent with a
+    // call-site model pin is rejected with its typed code intact and no session
+    // is spawned, so no rollback can strip the code from the error.
+    if (member.model && isBuiltinDelegationAgent(member.agent)) {
+      const result = resolveExplicitPinForDelegation({ pin: member.model, agent: member.agent, builtin: true })
+      if (result.kind === "error") throw Object.assign(new Error(result.message), { code: result.code })
     }
   }
 }
@@ -714,7 +722,9 @@ export function createTeamTools({
       const sessionReport = terminated.length === 0
         ? "none created"
         : terminated.map((entry) => `${entry.sessionID}=${entry.unverified ? "closed(unverified)" : entry.deleted ? "terminated" : `kept(${entry.error ?? "unknown"})`}`).join(", ")
-      throw new Error(`${base}. Rolled back: sessions [${sessionReport}], worktrees ${reclaimed}, record ${retained}.`)
+      const rethrown = new Error(`${base}. Rolled back: sessions [${sessionReport}], worktrees ${reclaimed}, record ${retained}.`)
+      if (error instanceof Error && typeof error.code === "string") rethrown.code = error.code
+      throw rethrown
     }
     if (scope.worktreeReconciler) { try { await scope.worktreeReconciler.clear({ teamName: name }) } catch { /* journal cleared best-effort */ } }
     const team = { ...pending, members, status: "active" }

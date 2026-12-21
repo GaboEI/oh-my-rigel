@@ -7,6 +7,7 @@ import {
   CATEGORY_MODEL_CHAINS,
   agentChain,
   categoryChain,
+  createModelDistributor,
   isModelAvailable,
   resolveFallbackModel,
 } from "./rigel-v2-native-model-chains.mjs"
@@ -195,4 +196,107 @@ test("categoryChain resolves canonical categories only", () => {
   expect(categoryChain("deep-high")).toBe(CATEGORY_MODEL_CHAINS["deep-high"])
   expect(categoryChain("QUICK")).toBe(CATEGORY_MODEL_CHAINS.quick)
   expect(categoryChain("not-a-category")).toBeUndefined()
+})
+
+// N2: round_robin rotates the unique chain entries per target before selection.
+const ROTATION_CHAIN = [
+  { providers: ["openai"], model: "rotation-a" },
+  { providers: ["openai"], model: "rotation-b" },
+  { providers: ["openai"], model: "rotation-c" },
+]
+const ROTATION_INVENTORY = [
+  { providerID: "openai", id: "rotation-a", enabled: true },
+  { providerID: "openai", id: "rotation-b", enabled: true },
+  { providerID: "openai", id: "rotation-c", enabled: true },
+]
+const selectedId = (target, extra = {}) => {
+  const selected = resolveFallbackModel({
+    chain: ROTATION_CHAIN,
+    availableModels: ROTATION_INVENTORY,
+    distribution: "round_robin",
+    target,
+    ...extra,
+  })
+  return selected?.id
+}
+
+test("resolveFallbackModel round_robin advances one cursor per target", () => {
+  expect(selectedId("category:n2-rotation-category")).toBe("rotation-a")
+  expect(selectedId("category:n2-rotation-category")).toBe("rotation-b")
+  expect(selectedId("category:n2-rotation-category")).toBe("rotation-c")
+  expect(selectedId("category:n2-rotation-category")).toBe("rotation-a")
+})
+
+test("resolveFallbackModel round_robin keeps category and agent cursors independent", () => {
+  expect(selectedId("category:n2-independent-cat")).toBe("rotation-a")
+  expect(selectedId("agent:n2-independent-agent")).toBe("rotation-a")
+  expect(selectedId("category:n2-independent-cat")).toBe("rotation-b")
+  expect(selectedId("agent:n2-independent-agent")).toBe("rotation-b")
+})
+
+test("resolveFallbackModel sequential does not rotate", () => {
+  for (let i = 0; i < 3; i += 1) {
+    const selected = resolveFallbackModel({
+      chain: ROTATION_CHAIN,
+      availableModels: ROTATION_INVENTORY,
+      distribution: "sequential",
+      target: "category:n2-sequential",
+    })
+    expect(selected?.id).toBe("rotation-a")
+  }
+})
+
+test("resolveFallbackModel round_robin rotates before availability/exclude_models filtering", () => {
+  const excludeModels = ["openai/rotation-b"]
+  const first = resolveFallbackModel({
+    chain: ROTATION_CHAIN,
+    availableModels: ROTATION_INVENTORY,
+    excludeModels,
+    distribution: "round_robin",
+    target: "category:n2-exclude",
+  })
+  const second = resolveFallbackModel({
+    chain: ROTATION_CHAIN,
+    availableModels: ROTATION_INVENTORY,
+    excludeModels,
+    distribution: "round_robin",
+    target: "category:n2-exclude",
+  })
+  expect(first?.id).toBe("rotation-a")
+  expect(second?.id).toBe("rotation-c")
+})
+
+test("round_robin never swallows a typed pin error (excluded pin stays model_unavailable)", async () => {
+  const { resolveExplicitPinForDelegation } = await import("./rigel-v2-native-explicit-chain.mjs")
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/rotation-a",
+    availableModels: ROTATION_INVENTORY,
+    excludeModels: ["openai/rotation-a"],
+    defaultRoute: "openai/rotation-b",
+    agent: { id: "custom-agent" },
+  })
+  expect(result.kind).toBe("error")
+  expect(result.code).toBe("model_unavailable")
+})
+
+test("createModelDistributor: unique models rotate per target and sequential is untouched", () => {
+  const distribute = createModelDistributor()
+  const models = [
+    { model: "rotation-a" },
+    { model: "rotation-b" },
+    { model: "rotation-a" },
+  ]
+  expect(distribute("category:fresh", models, "sequential")).toBe(models)
+  expect(distribute("category:fresh", models, "round_robin")).toEqual([{ model: "rotation-a" }, { model: "rotation-b" }])
+  expect(distribute("category:fresh", models, "round_robin")).toEqual([{ model: "rotation-b" }, { model: "rotation-a" }])
+})
+
+test("createModelDistributor: the same model id on two providers stays two rotating routes", () => {
+  const distribute = createModelDistributor()
+  const models = [
+    { providers: ["openai"], model: "shared" },
+    { providers: ["anthropic"], model: "shared" },
+  ]
+  expect(distribute("category:providers", models, "round_robin")).toEqual(models)
+  expect(distribute("category:providers", models, "round_robin")).toEqual([models[1], models[0]])
 })

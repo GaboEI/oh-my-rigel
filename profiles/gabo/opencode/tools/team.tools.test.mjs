@@ -1414,4 +1414,25 @@ describe("D5 follow-up: a working directory is only released when its session is
     expect(terminated).toEqual(["ses_scout"])
     expect(terminated).not.toContain("ses_victim")
   })
+
+  test("#given a built-in agent with a call-site model #when team_create runs #then it fails with agent_with_model and no session is created", async () => {
+    const repo = realRepo()
+    let spawns = 0
+    const { storage, tools } = realTeam({
+      repo,
+      bindSession: async () => {},
+      startMemberSession: async (assignment) => { spawns += 1; return { sessionID: `ses_${assignment.name}` } },
+      terminateMemberSession: async (sessionID) => ({ sessionID, deleted: true }),
+    })
+    let caught
+    try {
+      await tools.team_create.execute({ team_name: "typed", worktree: false, members: [
+        { name: "scout", agent: "explore", prompt: "a", model: "openai/gpt-6-luna" },
+      ] })
+    } catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught.code).toBe("agent_with_model")
+    expect(spawns).toBe(0)
+    expect(await storage.get("rigel-v2/team/p-default/typed")).toBeUndefined()
+  })
 })

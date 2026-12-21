@@ -22,7 +22,7 @@
  * pin the decision without booting the runtime.
  */
 
-import { categoryChain, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
+import { AGENT_MODEL_CHAINS, categoryChain, isModelAvailable, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { normalizeUserChain, normalizeUserChainEntry } from "./rigel-v2-native-categories.mjs"
 
@@ -229,7 +229,7 @@ export function agentOverrideChain(override, excludeModels) {
  * cannot be read (not an array), mirroring the setup-time "never fail closed"
  * rule.
  */
-export function resolveAgentDelegationModel(override, availableModels, excludeModels) {
+export function resolveAgentDelegationModel(override, availableModels, excludeModels, options = {}) {
   const chain = agentOverrideChain(override, excludeModels)
   if (chain.length === 0) return undefined
   const head = chain[0]
@@ -239,5 +239,128 @@ export function resolveAgentDelegationModel(override, availableModels, excludeMo
     ...(head.variant ? { variant: head.variant } : {}),
   }
   if (!Array.isArray(availableModels)) return headRef
-  return resolveFallbackModel({ chain, availableModels, excludeModels }) ?? headRef
+  return resolveFallbackModel({
+    chain,
+    availableModels,
+    excludeModels,
+    distribution: options.distribution,
+    target: options.target,
+  }) ?? headRef
+}
+
+const BUILTIN_DELEGATION_AGENTS = new Set(Object.keys(AGENT_MODEL_CHAINS))
+
+/** Whether a delegation target names a built-in managed agent. */
+export function isBuiltinDelegationAgent(agent) {
+  const key = normalizeAgentOverrideKey(typeof agent === "string" ? agent : (agent?.id ?? agent?.name))
+  return key.length > 0 && BUILTIN_DELEGATION_AGENTS.has(key)
+}
+
+function formatDefaultRoute(route) {
+  if (typeof route === "string" && route.trim()) return route.trim()
+  if (route && typeof route === "object") {
+    const provider = route.providerID ?? route.provider
+    const id = route.id ?? route.modelID ?? route.modelId ?? route.model
+    if (typeof provider === "string" && provider && typeof id === "string" && id) return `${provider}/${id}`
+    if (typeof id === "string" && id) return id
+  }
+  return undefined
+}
+
+function withDefaultRoute(message, defaultRoute) {
+  const route = formatDefaultRoute(defaultRoute)
+  return route
+    ? `${message} The child would otherwise start on the default route ${route}.`
+    : `${message} The child would otherwise start on the default route.`
+}
+
+function parseExplicitDelegationPin(pin) {
+  if (typeof pin === "string") {
+    const trimmed = pin.trim()
+    if (!trimmed) return undefined
+    const slash = trimmed.indexOf("/")
+    if (slash <= 0 || slash === trimmed.length - 1) return undefined
+    const parsed = parseModel(trimmed)
+    if (!parsed || !parsed.providerID || !parsed.id) return undefined
+    return parsed
+  }
+  if (pin && typeof pin === "object" && !Array.isArray(pin)) {
+    const parsed = parseModel(pin)
+    if (!parsed || !parsed.providerID || !parsed.id) return undefined
+    return parsed
+  }
+  return undefined
+}
+
+function pinDisplay(pin) {
+  if (typeof pin === "string") return pin.trim()
+  if (pin && typeof pin === "object") return formatDefaultRoute(pin) ?? JSON.stringify(pin)
+  return String(pin ?? "")
+}
+
+/**
+ * Validate an explicit call-site model pin for delegation (#16).
+ *
+ * Returns a discriminated result: `{ kind: "resolved", model }` or
+ * `{ kind: "error", code, message }`. A malformed/empty pin is
+ * `invalid_target`; a pin excluded by `exclude_models` or absent from the live
+ * model registry is `model_unavailable` (naming the pin and the default route);
+ * a built-in agent carrying a call-site pin is `agent_with_model`. Custom agents
+ * are allowed a call-site pin. Never falls through silently to the next model.
+ */
+export function resolveExplicitPinForDelegation({ pin, availableModels, excludeModels, defaultRoute, agent, builtin } = {}) {
+  const display = pinDisplay(pin)
+  if (display === "") {
+    return {
+      kind: "error",
+      code: "invalid_target",
+      message: "The task model pin is empty: use provider/model with an optional variant suffix.",
+    }
+  }
+  const isBuiltin = typeof builtin === "boolean" ? builtin : (agent?.builtin === true || isBuiltinDelegationAgent(agent))
+  if (isBuiltin) {
+    const name = typeof agent === "string" ? agent : (agent?.id ?? agent?.name ?? "builtin agent")
+    return {
+      kind: "error",
+      code: "agent_with_model",
+      message: `Agent "${name}" is a built-in agent; a call-site model pin is not allowed. Configure its model in omo.jsonc instead.`,
+    }
+  }
+  const parsed = parseExplicitDelegationPin(pin)
+  if (!parsed) {
+    return {
+      kind: "error",
+      code: "invalid_target",
+      message: `The task model pin "${display}" is malformed: use provider/model with an optional variant suffix.`,
+    }
+  }
+  const selector = `${parsed.providerID}/${parsed.id}`
+  if (Array.isArray(excludeModels) && excludeModels.length > 0 && isExcludedModel(selector, excludeModels)) {
+    return {
+      kind: "error",
+      code: "model_unavailable",
+      message: withDefaultRoute(
+        `The task model pin "${display}" resolves to ${selector}, which exclude_models in omo.json keeps out.`,
+        defaultRoute,
+      ),
+    }
+  }
+  if (!Array.isArray(availableModels) || !isModelAvailable(selector, availableModels)) {
+    return {
+      kind: "error",
+      code: "model_unavailable",
+      message: withDefaultRoute(
+        `The task model pin "${display}" did not resolve to a model in the live registry.`,
+        defaultRoute,
+      ),
+    }
+  }
+  return {
+    kind: "resolved",
+    model: {
+      providerID: parsed.providerID,
+      id: parsed.id,
+      ...(parsed.variant ? { variant: parsed.variant } : {}),
+    },
+  }
 }

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { agentOverrideChain, agentOverrideFor, categoryIsExplicit, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain } from "./rigel-v2-native-explicit-chain.mjs"
+import { agentOverrideChain, agentOverrideFor, categoryIsExplicit, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain, resolveExplicitPinForDelegation } from "./rigel-v2-native-explicit-chain.mjs"
 import { categoryChain } from "./rigel-v2-native-model-chains.mjs"
 import { readAgentOverridesFromConfig } from "./rigel-v2-native-config.mjs"
 
@@ -252,4 +252,88 @@ test("resolveAgentDelegationModel: an unavailable head falls through to an objec
   })
   expect(resolveAgentDelegationModel(agentOverrides.oracle, [{ providerID: "anthropic", id: "claude-opus-5-5", enabled: true }]))
     .toEqual({ providerID: "anthropic", id: "claude-opus-5-5" })
+})
+
+// #16: explicit call-site model pins are validated once and fail typed; they
+// never fall silently onto the next model.
+const PIN_INVENTORY = [
+  { providerID: "openai", id: "gpt-6-luna-fast", enabled: true },
+  { providerID: "opencode", id: "big-pickle", enabled: true },
+]
+
+test("resolveExplicitPinForDelegation: a valid pin on a custom agent resolves to a model ref", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-6-luna-fast",
+    availableModels: PIN_INVENTORY,
+    excludeModels: [],
+    defaultRoute: "opencode/big-pickle",
+    agent: { id: "my-reviewer", name: "my-reviewer" },
+  })
+  expect(result).toEqual({
+    kind: "resolved",
+    model: { providerID: "openai", id: "gpt-6-luna-fast" },
+  })
+})
+
+test("resolveExplicitPinForDelegation: an absent from registry pin is model_unavailable naming pin and default route", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-not-in-registry",
+    availableModels: PIN_INVENTORY,
+    excludeModels: [],
+    defaultRoute: "opencode/big-pickle",
+    agent: { id: "my-reviewer" },
+  })
+  expect(result.kind).toBe("error")
+  expect(result.code).toBe("model_unavailable")
+  expect(result.message).toContain("openai/gpt-not-in-registry")
+  expect(result.message).toContain("opencode/big-pickle")
+})
+
+test("resolveExplicitPinForDelegation: an empty or malformed pin is invalid_target", () => {
+  for (const pin of ["", "not-a-pin", "/gpt-6-luna-fast", "openai/"]) {
+    const result = resolveExplicitPinForDelegation({
+      pin,
+      availableModels: PIN_INVENTORY,
+      excludeModels: [],
+      agent: { id: "my-reviewer" },
+    })
+    expect(result.kind).toBe("error")
+    expect(result.code).toBe("invalid_target")
+  }
+})
+
+test("resolveExplicitPinForDelegation: an excluded pin is model_unavailable naming pin and default route", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-6-luna-fast",
+    availableModels: PIN_INVENTORY,
+    excludeModels: ["openai/gpt-6-luna-fast"],
+    defaultRoute: { providerID: "opencode", id: "big-pickle" },
+    agent: { id: "my-reviewer" },
+  })
+  expect(result.kind).toBe("error")
+  expect(result.code).toBe("model_unavailable")
+  expect(result.message).toContain("openai/gpt-6-luna-fast")
+  expect(result.message).toContain("opencode/big-pickle")
+})
+
+test("resolveExplicitPinForDelegation: a built-in agent with a pin is agent_with_model", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-6-luna-fast",
+    availableModels: PIN_INVENTORY,
+    excludeModels: [],
+    agent: { id: "explore", name: "Explore" },
+  })
+  expect(result.kind).toBe("error")
+  expect(result.code).toBe("agent_with_model")
+})
+
+test("resolveExplicitPinForDelegation: a custom agent with a pin is allowed", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "opencode/big-pickle",
+    availableModels: PIN_INVENTORY,
+    excludeModels: ["openai/gpt-6-luna-fast"],
+    agent: { id: "my-reviewer", name: "my-reviewer" },
+  })
+  expect(result.kind).toBe("resolved")
+  expect(result.model).toEqual({ providerID: "opencode", id: "big-pickle" })
 })

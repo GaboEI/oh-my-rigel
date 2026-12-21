@@ -298,6 +298,50 @@ function findRungAvailable(entry, availableModels, sameProviderAs) {
 }
 
 /**
+ * Per-target model distribution, ported from the parent's
+ * `createModelDistributor()` (`omo-config-core/src/models/models-distribution.ts`).
+ *
+ * A cursor is kept per target (`category:<name>`, `agent:<id>`). In
+ * `round_robin` the UNIQUE model entries rotate once per selection; in
+ * `sequential` (or an absent distribution) the list is returned untouched. The
+ * cursor advances even when the selected rung later proves unavailable, so
+ * successive spawns walk the configured entries in turn while availability and
+ * `exclude_models` still decide which rung is actually selected.
+ */
+export function createModelDistributor() {
+  const cursors = new Map()
+  return (target, models, distribution) => {
+    if (distribution !== "round_robin" || !Array.isArray(models) || models.length === 0) return models
+    const seen = new Set()
+    const unique = []
+    for (const entry of models) {
+      const model = typeof entry === "string" ? entry : entry?.model
+      const providers = Array.isArray(entry?.providers)
+        ? [...entry.providers].map((provider) => String(provider).trim().toLowerCase()).sort().join("|")
+        : ""
+      const key = typeof model === "string"
+        ? `${model.trim().toLowerCase().replace(/\([^()]+\)\s*$/, "").trim()}::${providers}`
+        : undefined
+      if (key === undefined) {
+        unique.push(entry)
+        continue
+      }
+      if (key === "" || seen.has(key)) continue
+      seen.add(key)
+      unique.push(entry)
+    }
+    if (unique.length === 0) return unique
+    const cursorKey = typeof target === "string" && target ? target : "default"
+    const start = (cursors.get(cursorKey) ?? 0) % unique.length
+    cursors.set(cursorKey, (start + 1) % unique.length)
+    return [...unique.slice(start), ...unique.slice(0, start)]
+  }
+}
+
+/** Shared distributor used by `resolveFallbackModel` (one cursor per target). */
+export const distributeModels = createModelDistributor()
+
+/**
  * Resolve which model a request should use.
  *
  * Returns the normalized current model when it is available and not failed.
@@ -309,8 +353,11 @@ function findRungAvailable(entry, availableModels, sameProviderAs) {
  * already selected). When set, only a model whose row is on that provider can
  * be returned, the current-model early return is provider-scoped for bare ids,
  * and a chain with no rung on that provider resolves to undefined.
+ *
+ * `distribution` + `target` enable `round_robin` spawning: the unique model
+ * entries are rotated BEFORE availability selection, per target cursor.
  */
-export function resolveFallbackModel({ chain, availableModels, currentModel, failedModels, sameProviderAs, excludeModels } = {}) {
+export function resolveFallbackModel({ chain, availableModels, currentModel, failedModels, sameProviderAs, excludeModels, distribution, target } = {}) {
   const failed = failedKeys(failedModels)
   const rawRows = Array.isArray(availableModels) ? availableModels : []
   const rows = Array.isArray(excludeModels) && excludeModels.length > 0
@@ -327,7 +374,8 @@ export function resolveFallbackModel({ chain, availableModels, currentModel, fai
     }
   }
   if (!Array.isArray(chain)) return undefined
-  for (const entry of chain) {
+  const orderedChain = distribution === "round_robin" ? distributeModels(target, chain, distribution) : chain
+  for (const entry of orderedChain) {
     if (isFailed(entry, failed)) continue
     const selected = findRungAvailable(entry, rows, constraint)
     if (selected) return selected

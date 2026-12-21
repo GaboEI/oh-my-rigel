@@ -67,7 +67,7 @@ export const NATIVE_DEFAULT_MODE_DEFAULTS = Object.freeze({
 const LAYER_KEYS = new Set([
   "formatOnMutation", "gateway", "$schema", "categories", "agents", "git_master", "disabled_mcps", "mcp_env_allowlist",
   "task", "teams", "models", "model_profiles", "model_profile", "memory",
-  "telemetry", "computer", "disabled_skills", "exclude_models", "openclaw", "[opencode]", "[native]", "[senpi]",
+  "telemetry", "computer", "disabled_skills", "exclude_models", "models_distribution", "openclaw", "[opencode]", "[native]", "[senpi]",
   "[codex]", "[omo]", "profiles", "_migrations", "legacy_migrations",
 ])
 // Block keys of OmoConfigLayerSchema / OmoConfigProfileSchema.
@@ -79,7 +79,7 @@ const PROFILE_KEYS = new Set(["categories", "disabled_skills", "exclude_models",
 
 const TARGET_KEYS = new Set([
   "monitor", "goal", "experimental", "team_mode", "skills", "disabled_tools", "disabled_agents", "disabled_mcps",
-  "disabled_skills", "exclude_models", "disabled_commands", "disabled_hooks", "categories", "agents", "ralph_loop", "hashline_edit", "openclaw",
+  "disabled_skills", "exclude_models", "models_distribution", "disabled_commands", "disabled_hooks", "categories", "agents", "ralph_loop", "hashline_edit", "openclaw",
   "default_mode",
 ])
 
@@ -148,6 +148,7 @@ const DECLARATION_ROOT_KINDS = Object.freeze({
   team_mode: "replace",
   default_mode: "replace",
   hashline_edit: "replace",
+  models_distribution: "replace",
   skills: "replace",
   openclaw: "replace",
   ralph_loop: "replace",
@@ -822,6 +823,14 @@ function validateCategoryEntry(value, path, categoryName, diagnostics) {
     if (Array.isArray(value.fallback_models)) parsed.fallback_models = [...value.fallback_models]
     else warn(diagnostics, `config: ${path}: categories.${categoryName}.fallback_models ignored (invalid value)`, `categories.${categoryName}.fallback_models`)
   }
+  if ("models_distribution" in value) {
+    if (value.models_distribution === "sequential" || value.models_distribution === "round_robin") {
+      parsed.models_distribution = value.models_distribution
+    } else {
+      warn(diagnostics, `config: ${path}: categories.${categoryName}.models_distribution ignored (invalid value)`, `categories.${categoryName}.models_distribution`)
+      parsed.models_distribution = "sequential"
+    }
+  }
   if ("reasoning" in value) {
     if (typeof value.reasoning === "string" || isPlainRecord(value.reasoning)) parsed.reasoning = value.reasoning
     else warn(diagnostics, `config: ${path}: categories.${categoryName}.reasoning ignored (invalid value)`, `categories.${categoryName}.reasoning`)
@@ -875,6 +884,9 @@ function parseConfigView(view, diagnostics) {
     } else if (key === "hashline_edit") {
       if (typeof value === "boolean") parsed.hashline_edit = value
       else warn(diagnostics, `config: ${view.path}: hashline_edit ignored (invalid value)`, "hashline_edit")
+    } else if (key === "models_distribution") {
+      if (value === "sequential" || value === "round_robin") parsed.models_distribution = value
+      else warn(diagnostics, `config: ${view.path}: models_distribution ignored (invalid value)`, "models_distribution")
     } else if (STRING_ARRAY_KEYS.has(key)) {
       if (Array.isArray(value)) parsed[key] = value.filter((entry) => typeof entry === "string")
       else warn(diagnostics, `config: ${view.path}: ${key} ignored (invalid value)`, key)
@@ -1289,6 +1301,10 @@ function buildResolvedConfigView(collected, directory) {
     // Root hashline_edit is authoritative; the legacy experimental placement is
     // folded in when the root key is absent, mirroring V1's config migration.
     hashline_edit: config.hashline_edit === true || config.experimental?.hashline_edit === true,
+    // N2 model-start distribution policy, kept OUTSIDE `experimental` so the
+    // pinned experimental view shape stays byte-identical. An invalid or absent
+    // value degrades to the undocumented default `sequential`.
+    models_distribution: config.models_distribution === "round_robin" ? "round_robin" : "sequential",
     disabled: {
       tools: config.disabled_tools ?? [],
       agents: config.disabled_agents ?? [],
@@ -1499,7 +1515,13 @@ export function readLiveAgentOverridesSource(options = {}) {
   // `~/.omo/omo.jsonc` through this one live-read authority instead of a second
   // parse. A file without a `categories` key yields `{}` (built-ins only), which
   // is identical to the previous behavior.
-  const source = { state: "loaded", path: userPath, overrides: readAgentOverridesFromConfig(view?.agents), categories: view?.categories }
+  const source = {
+    state: "loaded",
+    path: userPath,
+    overrides: readAgentOverridesFromConfig(view?.agents),
+    categories: view?.categories,
+    models_distribution: view?.models_distribution === "round_robin" ? "round_robin" : "sequential",
+  }
   return { ...source, exclude_models: view?.exclude_models ?? [] }
 }
 

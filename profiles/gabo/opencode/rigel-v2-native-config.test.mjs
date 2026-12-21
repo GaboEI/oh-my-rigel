@@ -1552,3 +1552,30 @@ describe("#given the user-only mcp_env_allowlist", () => {
     expect(resolved.allowlist).toEqual(["BAKED_VAR"])
   })
 })
+
+// N2: models_distribution lives OUTSIDE the pinned experimental shape.
+describe("#given models_distribution", () => {
+  test("#when absent #then the view defaults to sequential without touching experimental", () => {
+    const fixture = makeFixture()
+    const view = fixture.resolve()
+    expect(view.models_distribution).toBe("sequential")
+    expect(view.experimental).toEqual({ task_system: false, preemptive_compaction: false, truncate_all_tool_outputs: false })
+    expect(declaredState(view, "models_distribution")).toBe("undeclared")
+  })
+
+  test("#when authored round_robin in the opencode block #then the view keeps it and marks it declared", () => {
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "models_distribution": "round_robin" } }`)
+    const view = fixture.resolve()
+    expect(view.models_distribution).toBe("round_robin")
+    expect(declaredState(view, "models_distribution")).toBe("declared")
+  })
+
+  test("#when invalid #then it warns and falls back to sequential", () => {
+    const fixture = makeFixture()
+    fixture.writeUser(`{ "[opencode]": { "models_distribution": "random" } }`)
+    const view = fixture.resolve()
+    expect(view.models_distribution).toBe("sequential")
+    expect(view.diagnostics.some((line) => line.includes("models_distribution ignored (invalid value)"))).toBe(true)
+  })
+})

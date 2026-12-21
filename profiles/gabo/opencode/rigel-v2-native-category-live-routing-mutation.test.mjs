@@ -130,7 +130,7 @@ test("mutation: dropping the live categories field turns the config contract red
   const before = readFileSync(CONFIG_FILE)
   const receipt = await runMutation({
     file: CONFIG_FILE,
-    mutate: (source) => source.replace(", categories: view?.categories }", " }"),
+    mutate: (source) => source.replace(/\n    categories: view\?\.categories,/, ""),
     contract: sourceCarriesLiveCategories,
   })
   expect(receipt.contract).toBe(sourceCarriesLiveCategories.name)
