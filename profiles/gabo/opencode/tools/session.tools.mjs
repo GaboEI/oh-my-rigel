@@ -42,6 +42,8 @@ import {
   formatSearchResults,
   searchInMessages,
   buildSessionInfo,
+  messageAgent,
+  messageCreatedAt,
   normalizeTranscriptExport,
   countExportEntries,
   formatTranscript,
@@ -55,8 +57,11 @@ const MAX_SEARCH_SESSIONS = 50
 // Ask the V2 `GET /api/session` endpoint for one high page so the server's own
 // default cap never truncates before our filter/sort/slice. `session_list`
 // enriches at most the sliced `limit` (default: this page) with
-// `getSessionContext`, which bounds the N+1.
+// `getSessionContext`, which bounds the N+1. Session enumeration follows
+// `cursor.next` until every page is read or an explicit page ceiling is hit.
 const SESSION_ENUM_LIMIT = 200
+const MAX_SESSION_ENUM_PAGES = 50
+const SESSION_MESSAGE_PAGE_SIZE = 100
 const SERVER_API_UNAVAILABLE = "Error: OpenCode V2 server API unavailable"
 const SESSION_DOMAIN_UNAVAILABLE = "OpenCode V2 session domain is unavailable"
 
@@ -128,13 +133,6 @@ Agents Used: build, oracle, librarian
 Has Todos: Yes (12 items, 8 completed)
 Has Transcript: Yes (234 entries)`
 
-function withTimeout(promise, ms, operation) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${operation} timed out after ${ms}ms`)), ms)),
-  ])
-}
-
 function responseData(response) {
   if (response && typeof response === "object" && "data" in response) return response.data
   return response
@@ -182,6 +180,10 @@ function hasServerApi(serverApi) {
   return Boolean(serverApi) && typeof serverApi.getSessions === "function" && typeof serverApi.getSessionContext === "function"
 }
 
+function supportsMessagePaging(serverApi) {
+  return hasServerApi(serverApi) && typeof serverApi.getSessionMessagePage === "function"
+}
+
 function sessionListApiOf(client) {
   const api = sessionApiOf(client)
   return typeof api?.list === "function" ? api : undefined
@@ -202,14 +204,14 @@ function resolveEnumerationSource(clients, serverApi) {
 // Enumerate via the resolved source. The client `session.list` receives only the
 // parameters it documents (limit, directory); the server path keeps the full
 // V1 query (limit + order + directory).
-async function listSessions(source, query) {
+async function listSessions(source, query, signal) {
   if (source.kind === "client") {
     const mapped = {}
     if (typeof query?.limit === "number") mapped.limit = query.limit
     if (typeof query?.directory === "string") mapped.directory = query.directory
-    return listFromResult(await sessionListApiOf(source.client).list(mapped))
+    return listFromResult(await raceWithSignal(sessionListApiOf(source.client).list(mapped), signal))
   }
-  return await fetchSessions(source.serverApi, query)
+  return await fetchSessions(source.serverApi, query, signal)
 }
 
 // Read a session's messages through the same source that enumerated it.
@@ -233,10 +235,84 @@ function listFromResult(result) {
   return []
 }
 
-async function fetchSessions(serverApi, query) {
-  const result = await serverApi.getSessions(query)
-  if (!result?.ok) throw new Error(apiErrorMessage(result, "OpenCode V2 session request failed"))
-  return listFromResult(result)
+function readCursorNext(cursor) {
+  if (!cursor || typeof cursor !== "object" || Array.isArray(cursor) || !("next" in cursor)) return undefined
+  return typeof cursor.next === "string" && cursor.next.length > 0 ? cursor.next : undefined
+}
+
+function hasReadableCursor(cursor) {
+  if (!cursor || typeof cursor !== "object" || Array.isArray(cursor) || !("next" in cursor)) return false
+  const next = cursor.next
+  return next === null || next === undefined || (typeof next === "string" && next.length > 0)
+}
+
+function abortError() {
+  const error = new Error("OpenCode V2 request aborted")
+  error.code = "v2_http_aborted"
+  return error
+}
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener("abort", onAbort)
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(abortError())
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(value)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+async function fetchSessions(serverApi, query, signal) {
+  const sessions = []
+  const seenCursors = new Set()
+  let cursor
+  for (let page = 0; ; page += 1) {
+    if (signal?.aborted) throw abortError()
+    if (page >= MAX_SESSION_ENUM_PAGES) {
+      throw new Error(`OpenCode V2 session enumeration exceeded the explicit ${MAX_SESSION_ENUM_PAGES}-page ceiling`)
+    }
+    const pageQuery = { ...query }
+    if (typeof cursor === "string" && cursor.length > 0) pageQuery.cursor = cursor
+    else delete pageQuery.cursor
+    const result = await raceWithSignal(serverApi.getSessions(pageQuery), signal)
+    if (!result?.ok) throw new Error(apiErrorMessage(result, "OpenCode V2 session request failed"))
+    const body = result.data
+    if (!body || typeof body !== "object" || !Array.isArray(body.data)) {
+      throw new Error("OpenCode V2 session enumeration response has no data array")
+    }
+    sessions.push(...body.data)
+    const next = readCursorNext(body.cursor)
+    if (!next) {
+      const pageSize = typeof pageQuery.limit === "number" ? pageQuery.limit : SESSION_ENUM_LIMIT
+      if (body.data.length >= pageSize && !hasReadableCursor(body.cursor)) {
+        throw new Error(`Cannot page sessions: full page of ${body.data.length} sessions has no readable cursor.next`)
+      }
+      return sessions
+    }
+    if (seenCursors.has(next)) throw new Error(`OpenCode V2 session enumeration cursor repeated: ${next}`)
+    seenCursors.add(next)
+    cursor = next
+  }
 }
 
 async function fetchContextMessages(serverApi, sessionID) {
@@ -249,6 +325,109 @@ async function fetchContextMessages(serverApi, sessionID) {
 
 function isNotFoundError(error) {
   return Boolean(error) && error.code === "v2_http_not_found"
+}
+
+function createSessionPager(serverApi) {
+  let deferredReason
+
+  function markDeferred(detail) {
+    if (!deferredReason) deferredReason = detail
+    const error = new Error(`N40 session paging deferred for this host: ${detail}`)
+    error.code = "n40_paging_deferred"
+    return error
+  }
+
+  function assertNotDeferred(sessionID) {
+    if (!deferredReason) return
+    const error = new Error(`N40 session paging deferred for this host (session ${sessionID}): ${deferredReason}`)
+    error.code = "n40_paging_deferred"
+    throw error
+  }
+
+  async function fetchPage(sessionID, options, signal) {
+    assertNotDeferred(sessionID)
+    if (signal?.aborted) throw abortError()
+    let result
+    try {
+      result = await raceWithSignal(serverApi.getSessionMessagePage(sessionID, { ...options, signal }), signal)
+    } catch (error) {
+      if (signal?.aborted) throw abortError()
+      throw error
+    }
+    if (!result?.ok) {
+      const detail = apiErrorMessage(result, `OpenCode V2 message page request failed for ${sessionID}`)
+      if (result?.status === 404 || result?.error?.code === "v2_http_not_found") {
+        throw markDeferred(detail)
+      }
+      const error = new Error(detail)
+      if (result?.error?.code) error.code = result.error.code
+      throw error
+    }
+    const body = result.data
+    if (!body || typeof body !== "object" || !Array.isArray(body.data)) {
+      throw markDeferred(`message page response for ${sessionID} has no data array`)
+    }
+    return { messages: body.data, cursor: body.cursor }
+  }
+
+  async function forEachSessionMessagePage(sessionID, visit, { signal } = {}) {
+    assertNotDeferred(sessionID)
+    let cursor
+    const seenCursors = new Set()
+    for (;;) {
+      if (signal?.aborted) throw abortError()
+      const options = { limit: SESSION_MESSAGE_PAGE_SIZE, order: "desc" }
+      if (typeof cursor === "string" && cursor.length > 0) options.cursor = cursor
+      const page = await fetchPage(sessionID, options, signal)
+      const messages = page.messages
+      const next = readCursorNext(page.cursor)
+      if (messages.length >= SESSION_MESSAGE_PAGE_SIZE && !hasReadableCursor(page.cursor)) {
+        throw new Error(`Cannot page session ${sessionID}: full page of ${messages.length} messages has no readable cursor.next`)
+      }
+      if (messages.length > 0 && (await visit(messages)) === false) return
+      if (signal?.aborted) throw abortError()
+      if (!next) return
+      if (next === cursor || seenCursors.has(next)) {
+        throw new Error(`Cannot page session ${sessionID}: cursor did not advance`)
+      }
+      if (cursor !== undefined) seenCursors.add(cursor)
+      cursor = next
+    }
+  }
+
+  async function readSessionWindow(sessionID, { limit, fromEnd, signal } = {}) {
+    const max = typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : undefined
+    if (fromEnd && max !== undefined) {
+      assertNotDeferred(sessionID)
+      const page = await fetchPage(sessionID, { limit: max, order: "desc" }, signal)
+      return page.messages.slice(0, max).reverse()
+    }
+    const buffer = []
+    await forEachSessionMessagePage(sessionID, (messages) => {
+      for (const message of messages) buffer.push(message)
+      if (max !== undefined && buffer.length > max) buffer.splice(0, buffer.length - max)
+      return true
+    }, { signal })
+    return buffer.reverse()
+  }
+
+  return { forEachSessionMessagePage, readSessionWindow }
+}
+
+function buildSessionInfoFromStats(sessionID, stats, { todos = [], transcriptEntries = 0 } = {}) {
+  const todoList = Array.isArray(todos) ? todos : []
+  const entries = Number.isFinite(transcriptEntries) && transcriptEntries > 0 ? transcriptEntries : 0
+  return {
+    id: sessionID,
+    message_count: stats.count,
+    first_message: stats.firstMessage,
+    last_message: stats.lastMessage,
+    agents_used: Array.from(stats.agents),
+    has_todos: todoList.length > 0,
+    has_transcript: entries > 0,
+    todos: todoList,
+    transcript_entries: entries,
+  }
 }
 
 // ---- directory + date filtering (V1 storage.ts / directory-filter.ts) ------
@@ -294,11 +473,11 @@ function sessionUpdatedAt(session) {
 }
 
 // V1 `getMainSessions`: no parentID, optional directory match, newest first.
-async function enumerateMainSessions(source, directory) {
+async function enumerateMainSessions(source, directory, signal) {
   const filter = normalizeProjectFilter(directory)
   const query = { limit: SESSION_ENUM_LIMIT, order: "desc" }
   if (filter) query.directory = filter
-  const sessions = await listSessions(source, query)
+  const sessions = await listSessions(source, query, signal)
   return sessions
     .filter((session) => !session?.parentID)
     .filter((session) => !filter || sessionDirectoriesMatch(sessionDirectory(session), filter))
@@ -306,8 +485,8 @@ async function enumerateMainSessions(source, directory) {
 }
 
 // V1 `getAllSessions`: every session (children included), newest first.
-async function enumerateAllSessions(source) {
-  const sessions = await listSessions(source, { limit: SESSION_ENUM_LIMIT, order: "desc" })
+async function enumerateAllSessions(source, signal) {
+  const sessions = await listSessions(source, { limit: SESSION_ENUM_LIMIT, order: "desc" }, signal)
   return sessions
     .slice()
     .sort((a, b) => sessionUpdatedAt(b) - sessionUpdatedAt(a))
@@ -338,8 +517,9 @@ function withinDateRange(info, from, to) {
  * @param {string}   [input.directory]  default project directory for session_list
  * @param {Function} [input.readTodos]  per-session todo reader owned by the runtime
  */
-export function createSessionTools({ clients = [], serverApi, directory, readTodos } = {}) {
+export function createSessionTools({ clients = [], serverApi, directory, readTodos, searchTimeoutMs } = {}) {
   const enumerationSource = resolveEnumerationSource(clients, serverApi)
+  const pager = supportsMessagePaging(serverApi) ? createSessionPager(serverApi) : undefined
   async function readMessages(sessionID) {
     const client = pickClient(clients)
     if (client) return await getClientMessages(client, sessionID)
@@ -394,11 +574,11 @@ export function createSessionTools({ clients = [], serverApi, directory, readTod
       },
       additionalProperties: false,
     },
-    async execute(args = {}) {
+    async execute(args = {}, _context = {}) {
       try {
         if (!enumerationSource) return SERVER_API_UNAVAILABLE
         const filterDirectory = args.project_path ?? directory
-        const mainSessions = await enumerateMainSessions(enumerationSource, filterDirectory)
+        const mainSessions = await enumerateMainSessions(enumerationSource, filterDirectory, _context.abort)
         let sessionIDs = mainSessions.map((session) => session?.id).filter(Boolean)
         if (typeof args.limit === "number" && args.limit > 0) sessionIDs = sessionIDs.slice(0, args.limit)
         if (sessionIDs.length === 0) return NO_SESSIONS_MESSAGE
@@ -444,19 +624,29 @@ export function createSessionTools({ clients = [], serverApi, directory, readTod
         const sessionID = args.session_id
         if (typeof sessionID !== "string" || !sessionID) return "Error: Missing required parameter 'session_id'."
         const session = await readMeta(sessionID)
-        let messages = await readMessages(sessionID)
-        if (messages === null) return `Session not found: ${sessionID}`
-        if (!session && messages.length === 0) return `Session not found: ${sessionID}`
-        if (messages.length === 0) return `Session not found: ${sessionID}`
-        if (typeof args.limit === "number" && args.limit > 0) {
-          messages = args.from_end ? messages.slice(-args.limit) : messages.slice(0, args.limit)
+        let messages
+        if (pager) {
+          messages = await pager.readSessionWindow(sessionID, { limit: args.limit, fromEnd: args.from_end === true })
+        } else {
+          messages = await readMessages(sessionID)
+          if (messages === null) return `Session not found: ${sessionID}`
+          if (!session && messages.length === 0) return `Session not found: ${sessionID}`
+          if (messages.length === 0) return `Session not found: ${sessionID}`
+          if (typeof args.limit === "number" && args.limit > 0) {
+            messages = args.from_end ? messages.slice(-args.limit) : messages.slice(0, args.limit)
+          }
         }
+        if (messages.length === 0) return `Session not found: ${sessionID}`
         // V2 has no native session-todo API; the runtime injects a real reader
         // over its own per-session registry. An absent reader is honest (no
         // registry configured) and renders no todos, never a constant.
         const todos = args.include_todos === true ? await readTodosFor(sessionID) : []
         let output = formatSessionMessages(messages, args.include_todos === true, todos)
-        if (args.include_transcript === true) output += await transcriptSuffix(sessionID)
+        if (args.include_transcript === true) {
+          output += pager
+            ? formatTranscript(normalizeTranscriptExport(messages))
+            : await transcriptSuffix(sessionID)
+        }
         return output
       } catch (error) {
         return `Error: ${errorMessageOf(error)}`
@@ -478,32 +668,59 @@ export function createSessionTools({ clients = [], serverApi, directory, readTod
       additionalProperties: false,
     },
     async execute(args = {}) {
+      const query = args.query
+      if (typeof query !== "string" || !query) return "Error: Missing required parameter 'query'."
+      const scopedID = typeof args.session_id === "string" && args.session_id ? args.session_id : undefined
+      if (!scopedID && !enumerationSource) return SERVER_API_UNAVAILABLE
+      const resultLimit = typeof args.limit === "number" && args.limit > 0 ? args.limit : DEFAULT_SEARCH_LIMIT
+      const caseSensitive = args.case_sensitive === true
+      const timeout = Number.isFinite(searchTimeoutMs) && searchTimeoutMs > 0 ? searchTimeoutMs : SEARCH_TIMEOUT_MS
+      const controller = new AbortController()
+      const callerSignal = args.signal instanceof AbortSignal ? args.signal : undefined
+      const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal
+      const timer = setTimeout(() => controller.abort(), timeout)
       try {
-        const query = args.query
-        if (typeof query !== "string" || !query) return "Error: Missing required parameter 'query'."
-        const scopedID = typeof args.session_id === "string" && args.session_id ? args.session_id : undefined
-        if (!scopedID && !enumerationSource) return SERVER_API_UNAVAILABLE
-        const resultLimit = typeof args.limit === "number" && args.limit > 0 ? args.limit : DEFAULT_SEARCH_LIMIT
-        const caseSensitive = args.case_sensitive === true
-        const searchOperation = async () => {
+        const results = await (async () => {
           if (scopedID) {
-            const messages = (await readMessages(scopedID)) ?? []
+            if (pager) {
+              const scopedResults = []
+              await pager.forEachSessionMessagePage(scopedID, (messages) => {
+                const remaining = resultLimit - scopedResults.length
+                if (remaining <= 0) return false
+                scopedResults.push(...searchInMessages(scopedID, messages, query, caseSensitive, remaining))
+                return scopedResults.length < resultLimit
+              }, { signal })
+              return scopedResults.slice(0, resultLimit)
+            }
+            const messages = (await raceWithSignal(readMessages(scopedID), signal)) ?? []
             return searchInMessages(scopedID, messages, query, caseSensitive, resultLimit)
           }
-          const sessionIDs = (await enumerateAllSessions(enumerationSource)).slice(0, MAX_SEARCH_SESSIONS)
+          const sessionIDs = (await enumerateAllSessions(enumerationSource, signal)).slice(0, MAX_SEARCH_SESSIONS)
           const allResults = []
           for (const sessionID of sessionIDs) {
             if (allResults.length >= resultLimit) break
+            if (signal.aborted) throw abortError()
+            if (pager) {
+              await pager.forEachSessionMessagePage(sessionID, (messages) => {
+                const remaining = resultLimit - allResults.length
+                if (remaining <= 0) return false
+                allResults.push(...searchInMessages(sessionID, messages, query, caseSensitive, remaining))
+                return allResults.length < resultLimit
+              }, { signal })
+              continue
+            }
             const remaining = resultLimit - allResults.length
-            const messages = await readMessagesFrom(enumerationSource, sessionID)
+            const messages = await raceWithSignal(readMessagesFrom(enumerationSource, sessionID), signal)
             allResults.push(...searchInMessages(sessionID, messages, query, caseSensitive, remaining))
           }
           return allResults.slice(0, resultLimit)
-        }
-        const results = await withTimeout(searchOperation(), SEARCH_TIMEOUT_MS, "Search")
+        })()
         return formatSearchResults(results)
       } catch (error) {
+        if (controller.signal.aborted) return `Error: Search timed out after ${timeout}ms`
         return `Error: ${errorMessageOf(error)}`
+      } finally {
+        clearTimeout(timer)
       }
     },
   }
@@ -520,9 +737,30 @@ export function createSessionTools({ clients = [], serverApi, directory, readTod
       try {
         const sessionID = args.session_id
         if (typeof sessionID !== "string" || !sessionID) return "Error: Missing required parameter 'session_id'."
+        const session = await readMeta(sessionID)
+        if (pager) {
+          const stats = { count: 0, transcriptEntries: 0, firstMessage: undefined, lastMessage: undefined, agents: new Set() }
+          await pager.forEachSessionMessagePage(sessionID, (messages) => {
+            stats.transcriptEntries += countExportEntries(messages)
+            for (const message of messages) {
+              stats.count += 1
+              const agent = messageAgent(message)
+              if (agent) stats.agents.add(agent)
+              const created = messageCreatedAt(message)
+              if (created) {
+                const date = new Date(created)
+                if (!stats.firstMessage || date < stats.firstMessage) stats.firstMessage = date
+                if (!stats.lastMessage || date > stats.lastMessage) stats.lastMessage = date
+              }
+            }
+            return true
+          })
+          if (!session && stats.count === 0) return `Session not found: ${sessionID}`
+          const todos = await readTodosFor(sessionID)
+          return formatSessionInfo(buildSessionInfoFromStats(sessionID, stats, { todos, transcriptEntries: stats.transcriptEntries }))
+        }
         const messages = await readMessages(sessionID)
         if (messages === null) return `Session not found: ${sessionID}`
-        const session = await readMeta(sessionID)
         if (!session && messages.length === 0) return `Session not found: ${sessionID}`
         const todos = await readTodosFor(sessionID)
         const transcriptEntries = await readTranscriptCount(sessionID)

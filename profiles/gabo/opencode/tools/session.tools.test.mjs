@@ -28,15 +28,57 @@ function sessionInfo(id, { updated = 0, directory, location, parentID } = {}) {
 //   getSessions      -> { data: { data: Session.Info[], cursor } }
 //   getSessionContext-> { data: { data: Message.Info[] } }
 //   getSessionExport -> { data: { data: { info, messages } } }
-function fakeServerApi({ sessions = [], messagesById = {}, exportsById = {}, contextErrors = {}, sessionsResult } = {}) {
-  const calls = { getSessions: [], getSessionContext: [], getSessionExport: [] }
+function fakeServerApi({
+  sessions = [],
+  messagesById = {},
+  exportsById = {},
+  contextErrors = {},
+  pageErrors = {},
+  sessionsResult,
+  messagePageSize = 100,
+  sessionPageSize = 200,
+  omitPageCursor = false,
+  pageHandler,
+} = {}) {
+  const calls = { getSessions: [], getSessionContext: [], getSessionExport: [], getSessionMessagePage: [] }
   return {
     calls,
     available: true,
     async getSessions(query = {}) {
       calls.getSessions.push(query)
       if (sessionsResult) return sessionsResult
-      return ok({ data: sessions, cursor: undefined })
+      const limit = Number.isFinite(query.limit) && query.limit > 0 ? query.limit : sessionPageSize
+      const offset = typeof query.cursor === "string" && query.cursor.length > 0 ? Number(query.cursor) : 0
+      const start = Number.isFinite(offset) && offset >= 0 ? offset : 0
+      const page = sessions.slice(start, start + Math.min(limit, sessionPageSize))
+      const next = start + page.length < sessions.length ? String(start + page.length) : null
+      return ok({ data: page, cursor: { next, previous: null } })
+    },
+    async getSessionMessagePage(sessionID, options = {}) {
+      calls.getSessionMessagePage.push({ sessionID, ...options })
+      if (pageErrors[sessionID]) {
+        const failure = pageErrors[sessionID]
+        return typeof failure === "function" ? failure(options) : failure
+      }
+      if (typeof pageHandler === "function") {
+        const handled = await pageHandler(sessionID, options, calls.getSessionMessagePage.length)
+        if (handled !== undefined) return handled
+      }
+      const all = messagesById[sessionID] ?? []
+      const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : messagePageSize
+      const ordered = options.order === "asc" ? all.slice() : all.slice().reverse()
+      const offset = typeof options.cursor === "string" && options.cursor.length > 0 ? Number(options.cursor) : 0
+      const start = Number.isFinite(offset) && offset >= 0 ? offset : 0
+      const slice = ordered.slice(start, start + limit)
+      const nextOffset = start + slice.length
+      const body = { data: slice }
+      if (!omitPageCursor) {
+        body.cursor = {
+          next: nextOffset < ordered.length ? String(nextOffset) : null,
+          previous: start > 0 ? String(Math.max(0, start - limit)) : null,
+        }
+      }
+      return ok(body)
     },
     async getSessionContext(sessionID) {
       calls.getSessionContext.push(sessionID)
@@ -322,7 +364,8 @@ describe("#given a session search tool", () => {
     const output = await toolsFor({ serverApi: api }).session_search.execute({ query: "needle" })
     // then
     expect(output).toBe("No matches found.")
-    expect(api.calls.getSessionContext).toHaveLength(50)
+    expect(api.calls.getSessionMessagePage).toHaveLength(50)
+    expect(api.calls.getSessionContext).toHaveLength(0)
   })
 
   test("#when case_sensitive is set #then the match case is enforced", async () => {
@@ -544,6 +587,9 @@ describe("#given a session read tool", () => {
       messagesById: { ses_a: [message("m1", "user", "hello", 1)] },
       exportsById: { ses_a: fail("OpenCode V2 request failed (HTTP 503): GET /api/experimental/session/ses_a/export") },
     })
+    // This legacy contract belongs to the non-paged path; with a pager the
+    // transcript comes from the window already read, not from the export.
+    delete api.getSessionMessagePage
     // when
     const output = await toolsFor({ serverApi: api }).session_read.execute({ session_id: "ses_a", include_transcript: true })
     // then
@@ -582,6 +628,8 @@ describe("#given a session info tool", () => {
       messagesById: { ses_a: [message("m1", "user", "a", 1)] },
       exportsById: { ses_a: ok({ data: { info: { id: "ses_a" }, messages: [] } }) },
     })
+    // Legacy export contract, exercised on the non-paged path only.
+    delete api.getSessionMessagePage
     // when
     const output = await toolsFor({ serverApi: api }).session_info.execute({ session_id: "ses_a" })
     // then

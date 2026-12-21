@@ -519,12 +519,29 @@ export function createServerApi({
       if (!hasHeader(headers, "content-type")) headers["Content-Type"] = "application/json"
     }
     const timeout = Number.isFinite(init.timeout) ? init.timeout : DEFAULT_TIMEOUT_MS
+    if (init.signal?.aborted) {
+      return {
+        ok: false,
+        status: null,
+        data: null,
+        error: typedError("v2_http_aborted", `OpenCode V2 request aborted: ${method} ${path}`),
+      }
+    }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeout)
+    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
     let response
     try {
-      response = await fetchImpl(url, { method, headers, body, signal: controller.signal })
+      response = await fetchImpl(url, { method, headers, body, signal })
     } catch (error) {
+      if (init.signal?.aborted) {
+        return {
+          ok: false,
+          status: null,
+          data: null,
+          error: typedError("v2_http_aborted", `OpenCode V2 request aborted: ${method} ${path}`),
+        }
+      }
       if (controller.signal.aborted) {
         return {
           ok: false,
@@ -641,6 +658,17 @@ export function createServerApi({
     return await raw("GET", `/api/session/${encodeURIComponent(sessionID)}/context`, { timeout: SEARCH_TIMEOUT_MS })
   }
 
+  async function getSessionMessagePage(sessionID, { limit, order, cursor, signal, timeoutMs } = {}) {
+    const search = new URLSearchParams()
+    if (limit !== undefined && limit !== null) search.set("limit", String(limit))
+    if (order !== undefined && order !== null) search.set("order", String(order))
+    if (cursor !== undefined && cursor !== null) search.set("cursor", String(cursor))
+    const suffix = search.toString()
+    const init = { timeout: timeoutMs ?? SEARCH_TIMEOUT_MS }
+    if (signal) init.signal = signal
+    return await raw("GET", `/api/session/${encodeURIComponent(sessionID)}/message${suffix ? `?${suffix}` : ""}`, init)
+  }
+
   async function getSessionExport(sessionID) {
     return await raw("GET", `/api/experimental/session/${encodeURIComponent(sessionID)}/export`, { timeout: SEARCH_TIMEOUT_MS })
   }
@@ -684,6 +712,7 @@ export function createServerApi({
     verifyIdentity,
     getSessions,
     getSessionContext,
+    getSessionMessagePage,
     getSessionExport,
     createTerminal,
     listTerminals,
