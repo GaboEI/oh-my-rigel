@@ -36,6 +36,7 @@ import {
   isProviderExhaustionFallbackEligible,
   shouldRetryError,
 } from "./rigel-v2-background-error.mjs"
+import { resolveCompatibleReasoningEffort } from "./rigel-v2-native-reasoning-options.mjs"
 
 /** The agent a task falls back to when its configured agent is not registered. */
 export const FALLBACK_AGENT = "general"
@@ -308,6 +309,21 @@ function retryBlockReason(fallbackChain, attemptCount) {
  * "retry" | "fallback-agent" | "none". `nextModel.attemptCount` is the next
  * attempt number to store; there is no delay because V1 has no backoff here.
  */
+function reasoningEffortsForModel(modelInventory, providerID, modelID) {
+  if (!Array.isArray(modelInventory)) return undefined
+  const wantedProvider = String(providerID ?? "").toLowerCase()
+  const wantedModel = canonicalizeModelID(modelID)
+  const row = modelInventory.find((entry) => {
+    if (!entry || typeof entry !== "object") return false
+    const rowProvider = String(entry.providerID ?? entry.provider ?? "").toLowerCase()
+    const rowModel = entry.id ?? entry.modelID ?? entry.model
+    if (typeof rowModel !== "string") return false
+    if (rowProvider && wantedProvider && rowProvider !== wantedProvider) return false
+    return canonicalizeModelID(rowModel) === wantedModel
+  })
+  return row?.reasoningEfforts
+}
+
 export function decideBackgroundRetry({
   errorInfo,
   currentModel,
@@ -316,6 +332,7 @@ export function decideBackgroundRetry({
   fallbackChain,
   connectedProviders,
   modelsByProvider,
+  modelInventory,
   transform,
 } = {}) {
   if (isAgentNotFoundError(errorInfo) && currentAgent !== FALLBACK_AGENT) {
@@ -361,6 +378,13 @@ export function decideBackgroundRetry({
     }
   }
 
+  const resolvedReasoning = resolveCompatibleReasoningEffort({
+    modelID: selection.modelID,
+    providerID: selection.providerID,
+    requested: selection.fallback.reasoning,
+    reasoningEfforts: reasoningEffortsForModel(modelInventory, selection.providerID, selection.modelID),
+  })
+
   return {
     action: "retry",
     reason: "retry",
@@ -370,6 +394,7 @@ export function decideBackgroundRetry({
       modelID: selection.modelID,
       model: selection.fallback.model,
       variant: selection.fallback.variant,
+      ...(resolvedReasoning.value ? { reasoning: resolvedReasoning.value } : {}),
       attemptCount: selection.attemptCount,
     },
   }

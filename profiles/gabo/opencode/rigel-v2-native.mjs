@@ -12,6 +12,12 @@ import {
   normalizeToolDefinition,
 } from "./rigel-v2-native-core.mjs"
 import {
+  awaitClaim,
+  openClaim,
+  registerRuntimeFallbackRecoveryOwner,
+  settleClaim,
+} from "../rigel-v2-recovery-arbitration.mjs"
+import {
   categoryTaskPrompt,
   listV2ModelsFromClients,
   mergeCategories,
@@ -1165,9 +1171,9 @@ export default {
     }
     const applyReactiveFallback = async (sessionID) => {
       const state = sessionFallback.get(sessionID)
-      if (!state) return
+      if (!state) return { kind: "declined" }
       const chain = Array.isArray(state.chain) ? state.chain : []
-      if (state.attempts >= chain.length) return
+      if (state.attempts >= chain.length) return { kind: "exhausted" }
       if (typeof state.model === "string" && state.model) state.failedModels.add(state.model)
       state.attempts += 1
       // A user `fallback_models` chain does NOT include the running model, so the
@@ -1177,7 +1183,7 @@ export default {
       // full chain length changes nothing there.
       if (state.attempts > chain.length) {
         console.error(`[oh-my-rigel] Native V2 model fallback exhausted: session=${sessionID}; attempts=${state.attempts}/${chain.length}; last=${state.model ?? "unknown"}`)
-        return
+        return { kind: "exhausted" }
       }
       const availableModels = await readAvailableModels()
       // Reactive resolution walks the FULL chain and may change provider: unlike
@@ -1216,6 +1222,7 @@ export default {
           console.error(`[oh-my-rigel] Native V2 switchModel failed: session=${sessionID}; model=${next.id}; ${error instanceof Error ? error.message : String(error)}`)
         }
       }
+      return next?.id ? { kind: "claimed", nextModel: next.id } : { kind: "exhausted" }
     }
     // Seed a delegated child's fallback state at creation time, so a failure
     // that happens BEFORE `http.request` (an unavailable model or variant
@@ -1881,11 +1888,14 @@ export default {
       "session.next.compaction.started",
       "session.next.compaction.ended",
     ])
+    const recoveryOwnerRelease = registerRuntimeFallbackRecoveryOwner()
     const eventSubscription = typeof context?.event?.subscribe === "function"
       ? (async () => {
         try {
           for await (const event of context.event.subscribe({ signal: abortBackgroundHandoffs.signal })) {
             const sessionID = event?.sessionID ?? event?.data?.sessionID ?? event?.data?.session?.id ?? event?.properties?.sessionID
+            const recoveryEvent = typeof sessionID === "string" && (event.type === "session.execution.failed" || event.type === "session.error")
+            if (recoveryEvent) openClaim(event, sessionID)
             await claudeCodeHooks?.handleEvent?.({ ...event, sessionID })
             await contextLimitRecovery.handle({ ...event, sessionID })
             // OpenClaw outbound rides the SAME shared subscription. V2's
@@ -1981,7 +1991,8 @@ export default {
             // failed for that session, so the next request resolves the next
             // reachable rung. Independent of the background-handoff wake.
             if (typeof sessionID === "string" && (event.type === "session.execution.failed" || event.type === "session.error")) {
-              await applyReactiveFallback(sessionID)
+              const outcome = await applyReactiveFallback(sessionID)
+              settleClaim(event, outcome.kind === "declined" ? "declined" : "retry-owned")
             }
             // Task 15: a monitor's PTY exit is observed here so its record
             // transitions to `exited` without polling. The registry is created
@@ -2025,6 +2036,9 @@ export default {
               // Upstream 8e705a122: classify the child failure before finalizing.
               // A retryable failure re-launches on the next model a connected
               // provider actually serves; an unserved chain finalizes as failed.
+              // N18: the background manager may relaunch ONLY when the reactive
+              // recovery owner explicitly declined this event.
+              const recoveryDecision = await awaitClaim(event, { timeoutMs: 20_000 })
               const rows = await readAvailableModels()
               const modelsByProvider = rows ? {} : undefined
               for (const row of rows ?? []) {
@@ -2039,6 +2053,8 @@ export default {
                 sessionID,
                 connectedProviders: modelsByProvider ? Object.keys(modelsByProvider) : undefined,
                 modelsByProvider,
+                modelInventory: rows,
+                allowRetry: recoveryDecision === "declined",
               })
               continue
             }
@@ -2881,6 +2897,7 @@ export default {
       console.error(`[oh-my-rigel] Native V2 background restore failed: ${error instanceof Error ? error.message : String(error)}`)
     }
     return async () => {
+      recoveryOwnerRelease()
       abortBackgroundHandoffs.abort()
       // The abort signal disposes the background manager; call it explicitly so
       // teardown does not depend on the listener side effect.

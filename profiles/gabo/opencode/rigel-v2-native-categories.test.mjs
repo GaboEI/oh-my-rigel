@@ -1,5 +1,7 @@
 import { test, expect } from "bun:test"
 import { availableCategoryNames, mergeCategories, normalizeUserChain, normalizeUserChainEntry, resolveCategory } from "./rigel-v2-native-categories.mjs"
+import { resolveEffectiveChain } from "./rigel-v2-native-explicit-chain.mjs"
+import { decideBackgroundRetry } from "./rigel-v2-background-retry.mjs"
 
 test("exports the complete upstream builtin category set", () => {
   expect(availableCategoryNames()).toEqual([
@@ -142,7 +144,7 @@ test("an explicit user model with no reachable model names the user model in the
 // provider, not to a provider-less rung the resolver silently drops.
 test("normalizeUserChainEntry parses a provider-prefixed object model", () => {
   expect(normalizeUserChainEntry({ model: "anthropic/claude-opus-5-5", reasoning: "medium" }))
-    .toEqual({ providers: ["anthropic"], model: "claude-opus-5-5" })
+    .toEqual({ providers: ["anthropic"], model: "claude-opus-5-5", reasoning: "medium" })
 })
 
 test("an object entry as the FIRST user chain rung is the selected model", async () => {
@@ -223,7 +225,25 @@ test("a bare object model without a prefix keeps its provider-less shape", () =>
 test("fallback_models normalizes an object entry like a string one", () => {
   expect(normalizeUserChain([{ model: "anthropic/claude-opus-5-5", reasoning: "medium" }, "openai/gpt-6-luna-fast(low)"]))
     .toEqual([
-      { providers: ["anthropic"], model: "claude-opus-5-5" },
+      { providers: ["anthropic"], model: "claude-opus-5-5", reasoning: "medium" },
       { providers: ["openai"], model: "gpt-6-luna-fast", variant: "low" },
     ])
+})
+
+test("configured reasoning survives config -> effective chain -> retry modelRef", () => {
+  const configured = normalizeUserChain([{ model: "openai/gpt-6-astra", variant: "low", reasoning: "max" }])
+  const effective = resolveEffectiveChain({ descriptor: { name: "custom", explicit: true, chain: configured }, excludeModels: [] })
+  expect(effective[0]).toMatchObject({ model: "gpt-6-astra", variant: "low", reasoning: "max" })
+
+  const decision = decideBackgroundRetry({
+    errorInfo: { name: "RateLimitError", message: "rate limit" },
+    currentModel: { providerID: "openai", id: "other-model" },
+    currentAgent: "x",
+    attemptCount: 0,
+    fallbackChain: effective,
+    connectedProviders: ["openai"],
+    modelsByProvider: { openai: ["gpt-6-astra"] },
+    modelInventory: [{ providerID: "openai", id: "gpt-6-astra", reasoningEfforts: ["low", "medium", "high"] }],
+  })
+  expect(decision.nextModel).toMatchObject({ modelID: "gpt-6-astra", variant: "low", reasoning: "high" })
 })

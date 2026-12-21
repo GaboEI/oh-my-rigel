@@ -720,7 +720,7 @@ export function createBackgroundManager({
    * makes repeated `session.execution.failed` events for one session finalize at
    * most once.
    */
-  async function handleChildFailure({ sessionID, errorInfo, connectedProviders, modelsByProvider } = {}) {
+  async function handleChildFailure({ sessionID, errorInfo, connectedProviders, modelsByProvider, modelInventory, allowRetry = true } = {}) {
     if (disposed) return { action: "ignored" }
     const taskId = bySession.get(sessionID)
     const record = taskId ? tasks.get(taskId) : undefined
@@ -748,15 +748,21 @@ export function createBackgroundManager({
         fallbackChain,
         connectedProviders,
         modelsByProvider,
+        modelInventory,
       })
-      if (decision.action === "retry" && decision.nextModel) {
+      if (allowRetry && decision.action === "retry" && decision.nextModel) {
         const next = decision.nextModel
         return relaunch(record, {
-          model: { providerID: next.providerID, id: next.modelID, ...(next.variant ? { variant: next.variant } : {}) },
+          model: {
+            providerID: next.providerID,
+            id: next.modelID,
+            ...(next.variant ? { variant: next.variant } : {}),
+            ...(next.reasoning ? { reasoning: next.reasoning } : {}),
+          },
           attempt: next.attemptCount,
         })
       }
-      if (decision.action === "fallback-agent") {
+      if (allowRetry && decision.action === "fallback-agent") {
         return relaunch(record, { agent: { name: FALLBACK_AGENT }, attempt: (record.retryAttempt ?? 0) + 1 })
       }
       enqueueHandoff(sessionID, "failed", resolvedError === undefined ? undefined : describeSessionError(resolvedError))

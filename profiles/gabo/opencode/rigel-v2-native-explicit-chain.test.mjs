@@ -227,7 +227,7 @@ test("agentOverrideChain: an object rung in the SECOND position keeps its provid
   })
   expect(agentOverrideChain(agentOverrides.oracle)).toEqual([
     { providers: ["openai"], model: "gpt-6-astra" },
-    { providers: ["anthropic"], model: "claude-opus-5-5" },
+    { providers: ["anthropic"], model: "claude-opus-5-5", reasoning: "medium" },
   ])
 })
 
@@ -240,7 +240,7 @@ test("agentOverrideChain: an object in fallback_models keeps its provider", () =
   })
   expect(agentOverrideChain(agentOverrides.oracle)).toEqual([
     { providers: ["openai"], model: "gpt-6-astra" },
-    { providers: ["anthropic"], model: "claude-opus-5-5" },
+    { providers: ["anthropic"], model: "claude-opus-5-5", reasoning: "medium" },
   ])
 })
 

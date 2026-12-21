@@ -621,3 +621,52 @@ describe("#when filterProvidersServingModel is applied directly", () => {
     expect(kept).toEqual(["deepseek", "anthropic"])
   })
 })
+
+// N42: the retry decision carries the next rung's `reasoning`, resolved against
+// the live host inventory's declared `reasoningEfforts` (never converted to
+// `variant`, and omitted when the model declares no compatible capability).
+describe("#when the fallback rung declares reasoning and the host inventory declares reasoningEfforts", () => {
+  const baseArgs = {
+    errorInfo: { statusCode: 429 },
+    currentModel: { providerID: "anthropic", modelID: "claude-sonnet-5" },
+    attemptCount: 0,
+    connectedProviders: ["openai"],
+    modelsByProvider: { openai: ["gpt-6-astra"] },
+  }
+
+  test("#then a supported reasoning level is kept alongside the variant", () => {
+    const decision = decideBackgroundRetry({
+      ...baseArgs,
+      fallbackChain: [{ providers: ["openai"], model: "gpt-6-astra", variant: "high", reasoning: "xhigh" }],
+      modelInventory: [{ providerID: "openai", id: "gpt-6-astra", reasoningEfforts: ["low", "medium", "high", "xhigh", "max"] }],
+    })
+    expect(decision.action).toBe("retry")
+    expect(decision.nextModel.variant).toBe("high")
+    expect(decision.nextModel.reasoning).toBe("xhigh")
+    expect(["low", "medium", "high", "xhigh", "max"]).toContain(decision.nextModel.reasoning)
+  })
+
+  test("#then an unsupported reasoning level degrades to the closest supported one without becoming a variant", () => {
+    const decision = decideBackgroundRetry({
+      ...baseArgs,
+      fallbackChain: [{ providers: ["openai"], model: "gpt-6-astra", variant: "low", reasoning: "max" }],
+      modelInventory: [{ providerID: "openai", id: "gpt-6-astra", reasoningEfforts: ["low", "medium", "high"] }],
+    })
+    expect(decision.action).toBe("retry")
+    expect(decision.nextModel.reasoning).toBe("high")
+    expect(decision.nextModel.variant).toBe("low")
+    expect(["low", "medium", "high"]).toContain(decision.nextModel.reasoning)
+  })
+
+  test("#then an unknown model family with no capabilities omits reasoning and never turns it into variant", () => {
+    const decision = decideBackgroundRetry({
+      ...baseArgs,
+      modelsByProvider: { openai: ["mystery-model-x"] },
+      fallbackChain: [{ providers: ["openai"], model: "mystery-model-x", reasoning: "high" }],
+      modelInventory: [{ providerID: "openai", id: "mystery-model-x" }],
+    })
+    expect(decision.action).toBe("retry")
+    expect(decision.nextModel).not.toHaveProperty("reasoning")
+    expect(decision.nextModel.variant).toBeUndefined()
+  })
+})

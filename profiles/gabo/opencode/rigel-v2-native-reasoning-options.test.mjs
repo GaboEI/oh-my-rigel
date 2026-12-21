@@ -8,6 +8,7 @@ import {
   impliesAdaptiveThinking,
   isAlreadyHighVariant,
   normalizeReasoningLevel,
+  resolveCompatibleReasoningEffort,
   reasoningEffortFromThinking,
   stripCodeText,
   thinkingBudgetForLevel,
@@ -233,6 +234,18 @@ test("think keyword is suppressed for already-high models, disabled think-mode, 
 test("reasoning options never carry a model variant key, so agent/category variant routing is untouched", () => {
   const { options } = buildReasoningOptions({ tuning: { reasoning: "high" }, currentTurnText: "please think", modelID: "gpt-5" })
   expect(Object.prototype.hasOwnProperty.call(options, "variant")).toBe(false)
+})
+
+test("a known family without live reasoningEfforts metadata yields no reasoning instead of a guessed level", () => {
+  const result = resolveCompatibleReasoningEffort({ modelID: "gpt-6-astra", requested: "max", reasoningEfforts: undefined })
+  expect(result.value).toBeUndefined()
+  expect(result.reason).toBe("unsupported-by-model-family")
+})
+
+test("an unknown family without live reasoningEfforts metadata yields no reasoning", () => {
+  const result = resolveCompatibleReasoningEffort({ modelID: "totally-unknown-model", requested: "high", reasoningEfforts: [] })
+  expect(result.value).toBeUndefined()
+  expect(result.reason).toBe("unknown-model-family")
 })
 
 

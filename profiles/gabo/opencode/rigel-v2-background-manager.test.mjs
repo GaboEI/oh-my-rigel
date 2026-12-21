@@ -1792,7 +1792,7 @@ describe("#given a failed background child and a configured fallback chain", () 
     const manager = createBackgroundManager({
       startChild: async (descriptor, onSession) => {
         const id = `ses_${descriptor.taskId}`
-        starts.push({ taskId: descriptor.taskId, model: descriptor.model })
+        starts.push({ taskId: descriptor.taskId, model: descriptor.modelRef })
         onSession(id)
         return { sessionID: id }
       },
@@ -1862,6 +1862,43 @@ describe("#given a failed background child and a configured fallback chain", () 
     expect(result.action).toBe("none")
     expect(handoffs.map((item) => item.status)).toEqual(["failed"])
     expect(handoffs[0].child.error).toBe("terminal quota exhausted")
+    await manager.dispose()
+  })
+})
+
+// N42: the manager relaunch payload carries the resolved reasoning alongside
+// the existing variant.
+describe("#given a fallback rung with reasoning and a host capability list", () => {
+  test("#when the child is relaunched #then the model carries both variant and the clamped reasoning", async () => {
+    const starts = []
+    const manager = createBackgroundManager({
+      startChild: async (descriptor, onSession) => {
+        const id = `ses_${descriptor.taskId}`
+        starts.push({ taskId: descriptor.taskId, model: descriptor.modelRef })
+        onSession(id)
+        return { sessionID: id }
+      },
+      runHandoff: async () => {},
+      readStoppedError: async () => ({ name: "RateLimitError", message: "rate limit" }),
+      resolveFallbackChain: () => [
+        { providers: ["openai"], model: "gpt-6-astra", variant: "xhigh", reasoning: "max" },
+      ],
+    })
+    manager.admit({ taskId: "t1", parentSessionID: "p", agent: { name: "x" }, prompt: "work", modelKey: "m" })
+    await manager.whenIdle()
+    const first = manager.getTask("t1")
+
+    const result = await manager.handleChildFailure({
+      sessionID: first.sessionID,
+      connectedProviders: ["openai"],
+      modelsByProvider: { openai: ["gpt-6-astra"] },
+      modelInventory: [{ providerID: "openai", id: "gpt-6-astra", reasoningEfforts: ["low", "medium", "high"] }],
+    })
+    await manager.whenIdle()
+
+    expect(result.action).toBe("retry")
+    expect(result.model).toEqual({ providerID: "openai", id: "gpt-6-astra", variant: "xhigh", reasoning: "high" })
+    expect(starts.at(-1).model).toEqual({ providerID: "openai", id: "gpt-6-astra", variant: "xhigh", reasoning: "high" })
     await manager.dispose()
   })
 })

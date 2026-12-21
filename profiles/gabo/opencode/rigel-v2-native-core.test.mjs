@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   delegateNamedAgent,
+  captureRunOutputWatermark,
   completedChildText,
   resumeDelegatedSession,
   listCallableAgents,
@@ -255,22 +256,55 @@ describe("Rigel native OpenCode V2 delegation", () => {
     expect(resolved).toMatchObject({ id: "plan" })
     expect(resolved.name).not.toBe("Prometheus - Plan Builder")
     const calls = []
+    const oldMessage = { id: "msg_old", type: "assistant", time: { created: 100 }, content: [{ type: "text", text: "old" }] }
+    const newMessage = { id: "msg_new", type: "assistant", time: { created: 200 }, content: [{ type: "text", text: "continued" }] }
+    let contextReads = 0
     const resumed = await resumeDelegatedSession({
       client: { session: {
         create: async () => { throw new Error("not used") },
         prompt: async (input) => { calls.push(["prompt", input]) },
         wait: async (input) => { calls.push(["wait", input]) },
-        context: async (input) => { calls.push(["context", input]); return { data: [{ type: "assistant", content: [{ type: "text", text: "continued" }] }] } },
+        context: async (input) => {
+          calls.push(["context", input])
+          contextReads += 1
+          return { data: contextReads === 1 ? [oldMessage] : [oldMessage, newMessage] }
+        },
       } },
       sessionID: "ses_child",
       prompt: "continue the analysis",
     })
     expect(resumed).toEqual({ sessionID: "ses_child", background: false, result: "continued" })
     expect(calls).toEqual([
+      ["context", { sessionID: "ses_child" }],
       ["prompt", { sessionID: "ses_child", text: "<rigel-native-child-task>\ncontinue the analysis", resume: true }],
       ["wait", { sessionID: "ses_child" }],
       ["context", { sessionID: "ses_child" }],
     ])
+  })
+
+  test("N48: completedChildText with a watermark returns only messages after the boundary", () => {
+    const oldMessage = { id: "m_old", type: "assistant", time: { created: 100 }, content: [{ type: "text", text: "stale answer" }] }
+    const newMessage = { id: "m_new", type: "assistant", time: { created: 200 }, content: [{ type: "text", text: "fresh answer" }] }
+    const watermark = captureRunOutputWatermark({ data: [oldMessage] })
+    expect(watermark).toEqual({ id: "m_old", created: 100 })
+    expect(completedChildText({ data: [oldMessage, newMessage] }, watermark)).toBe("fresh answer")
+    // Compaction removed the boundary message; the timestamp watermark still filters.
+    expect(completedChildText({ data: [newMessage] }, watermark)).toBe("fresh answer")
+  })
+
+  test("N48: resume with old output and no new text is declared failed, not an empty success", async () => {
+    const oldMessage = { id: "m_old", type: "assistant", time: { created: 100 }, content: [{ type: "text", text: "previous run answer" }] }
+    const resumed = resumeDelegatedSession({
+      client: { session: {
+        create: async () => { throw new Error("not used") },
+        prompt: async () => ({ data: {} }),
+        wait: async () => ({ data: {} }),
+        context: async () => ({ data: [oldMessage] }),
+      } },
+      sessionID: "ses_child",
+      prompt: "continue with no new text",
+    })
+    await expect(resumed).rejects.toThrow("resumed child produced no new output")
   })
 
   test("places a callable core-mode inventory at the canonical head regardless of host order", async () => {

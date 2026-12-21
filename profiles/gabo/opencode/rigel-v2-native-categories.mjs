@@ -217,11 +217,12 @@ export function normalizeUserChainEntry(entry) {
     ? declaredProviders
     : (parsed?.providerID ? [parsed.providerID] : [])
   const variant = typeof entry.variant === "string" && entry.variant ? entry.variant : parsed?.variant
-  return { providers, model: parsed?.id ?? raw, ...(variant ? { variant } : {}) }
+  const reasoning = typeof entry.reasoning === "string" && entry.reasoning.trim() ? entry.reasoning.trim() : undefined
+  return { providers, model: parsed?.id ?? raw, ...(variant ? { variant } : {}), ...(reasoning ? { reasoning } : {}) }
 }
 
 /**
- * Normalize a user `fallback_models` list into the `{ providers, model, variant }`
+ * Normalize a user `fallback_models` list into the `{ providers, model, variant, reasoning? }`
  * chain `resolveFallbackModel` walks, or `undefined` when the list is absent or
  * empty. Reuses the same entry shape as the category `models` chain.
  */

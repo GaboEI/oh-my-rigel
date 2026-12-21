@@ -244,3 +244,112 @@ export function buildReasoningOptions({ tuning, currentTurnText, modelID, provid
   }
   return { options, source: null }
 }
+
+// ---------------------------------------------------------------------------
+// N42: capability-aware reasoning resolution.
+//
+// Plain-JS port of the reasoning semantics in
+//   packages/model-core/src/model-settings-compatibility.ts
+//     resolveField / unsupported-by-model-metadata / unknown-model-family
+//   packages/model-core/src/reasoning-level.ts
+//     clampReasoningLevel
+//   packages/model-core/src/model-capability-heuristics.ts
+//     HEURISTIC_MODEL_FAMILY_REGISTRY + detectHeuristicModelFamily
+// The runtime cannot import TypeScript from `packages/`, so the metadata
+// (model.list `reasoningEfforts`) is the ONLY source for compatibility. The
+// heuristic registry describes families for other decisions, but missing
+// capabilities means reasoning is omitted, never guessed from a family.
+// ---------------------------------------------------------------------------
+
+function normalizeCapabilitiesReasoningEfforts(values) {
+  if (!Array.isArray(values) || values.length === 0) return undefined
+  const result = []
+  for (const value of values) {
+    if (typeof value !== "string") continue
+    const lower = value.trim().toLowerCase()
+    if (!lower) continue
+    const normalized = lower === "none" ? "off" : lower
+    if (!result.includes(normalized)) result.push(normalized)
+  }
+  return result.length > 0 ? result : undefined
+}
+
+/** Mirror of model-core `clampReasoningLevel`: walk down the ladder to an allowed tier. */
+export function clampReasoningLevel(value, allowed) {
+  const normalized = normalizeReasoningLevel(value)
+  const allowedList = normalizeCapabilitiesReasoningEfforts(allowed)
+  if (normalized === undefined || !allowedList) return undefined
+  const requestedIndex = REASONING_LEVELS.indexOf(normalized)
+  if (requestedIndex === -1) return undefined
+  for (let index = requestedIndex; index >= 0; index -= 1) {
+    const candidate = REASONING_LEVELS[index]
+    if (allowedList.includes(candidate)) return candidate
+  }
+  return undefined
+}
+
+const HEURISTIC_REASONING_FAMILIES = [
+  { family: "claude-opus", pattern: /claude(?:-\d+(?:-\d+)*)?-opus/ },
+  { family: "claude-non-opus", includes: ["claude"] },
+  { family: "openai-deep-research", includes: ["o3-deep-research", "o4-mini-deep-research"], reasoningEfforts: ["off", "minimal", "low", "medium", "high"] },
+  { family: "openai-reasoning", pattern: /(?:^|\/)o\d(?:$|-)/, reasoningEfforts: ["off", "minimal", "low", "medium", "high"] },
+  { family: "gpt-6-astra", pattern: /gpt-6-astra/, reasoningEfforts: ["low", "medium", "high", "xhigh", "max"], reasoningEffortAliases: { off: "low", minimal: "low" } },
+  { family: "gpt-6.1-sol", pattern: /gpt-6-1-sol/, reasoningEfforts: ["low", "medium", "high", "xhigh", "max"], reasoningEffortAliases: { off: "low", minimal: "low" } },
+  { family: "gpt-6", includes: ["gpt-6"], reasoningEfforts: ["off", "low", "medium", "high", "xhigh", "max"], reasoningEffortAliases: { minimal: "low" } },
+  { family: "gpt-5", includes: ["gpt-5"], reasoningEfforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  { family: "gpt-legacy", includes: ["gpt"] },
+  { family: "gemini", includes: ["gemini"] },
+  { family: "qwen", includes: ["qwen"] },
+  { family: "grok", includes: ["grok"], reasoningEfforts: ["low", "medium", "high"] },
+  { family: "kimi-thinking", pattern: /(?:kimi.*-(?:thinking|think)|k2(?:.*-(?:thinking|think)|[-.]?p\d))/ },
+  { family: "kimi", pattern: /(?:kimi|k2(?![-.]?p\d))/ },
+  { family: "glm", includes: ["glm"], reasoningEfforts: ["high", "max"], reasoningEffortAliases: { low: "high", medium: "high", xhigh: "max" } },
+  { family: "minimax", includes: ["minimax"] },
+  { family: "deepseek", includes: ["deepseek"], reasoningEfforts: ["high", "max"], reasoningEffortAliases: { low: "high", medium: "high", xhigh: "max" } },
+  { family: "mistral", includes: ["mistral", "codestral"] },
+  { family: "llama", includes: ["llama"] },
+]
+
+function heuristicModelName(modelID) {
+  const raw = String(modelID ?? "")
+  const slash = raw.lastIndexOf("/")
+  const base = slash === -1 ? raw : raw.slice(slash + 1)
+  return base.toLowerCase().replace(/\.(\d+)/g, "-$1")
+}
+
+/** Mirror of `detectHeuristicModelFamily` (reasoning-relevant fields only). */
+export function detectHeuristicModelFamily(modelID) {
+  const normalized = heuristicModelName(modelID)
+  for (const definition of HEURISTIC_REASONING_FAMILIES) {
+    if (definition.pattern?.test(normalized)) return definition
+    if (definition.includes?.some((value) => normalized.includes(value))) return definition
+  }
+  return undefined
+}
+
+/**
+ * Resolve the reasoning effort for a target model against the live host
+ * inventory's declared `reasoningEfforts` only. Without a non-empty list in
+ * the live inventory there is no basis to choose a level: `value: undefined`
+ * means the caller MUST omit `reasoning` rather than guess from the model family.
+ */
+export function resolveCompatibleReasoningEffort({ modelID, requested, reasoningEfforts } = {}) {
+  const normalized = normalizeReasoningLevel(requested)
+  if (normalized === undefined) {
+    return {
+      value: undefined,
+      reason: requested === undefined || requested === null || requested === "" ? "not-requested" : "unsupported-by-model-metadata",
+    }
+  }
+  const rawRequested = String(requested ?? "").trim().toLowerCase()
+  const family = detectHeuristicModelFamily(modelID)
+  const metadataEfforts = normalizeCapabilitiesReasoningEfforts(reasoningEfforts)
+  if (metadataEfforts) {
+    if (metadataEfforts.includes(normalized)) return { value: normalized, reason: undefined }
+    const alias = family?.reasoningEffortAliases?.[rawRequested] ?? family?.reasoningEffortAliases?.[normalized]
+    if (alias && metadataEfforts.includes(alias)) return { value: alias, reason: "unsupported-by-model-metadata" }
+    return { value: clampReasoningLevel(normalized, metadataEfforts), reason: "unsupported-by-model-metadata" }
+  }
+  if (family) return { value: undefined, reason: "unsupported-by-model-family" }
+  return { value: undefined, reason: "unknown-model-family" }
+}

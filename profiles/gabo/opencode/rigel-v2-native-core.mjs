@@ -139,10 +139,78 @@ function contextData(response) {
   return Array.isArray(response) ? response : (response?.data ?? [])
 }
 
-export function completedChildText(response) {
+function persistentMessageId(message) {
+  if (!message || typeof message !== "object") return undefined
+  for (const candidate of [message.id, message.messageID, message.info?.id]) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate
+  }
+  return undefined
+}
+
+function persistentMessageTime(message) {
+  if (!message || typeof message !== "object") return undefined
+  const raw = message.time?.created ?? message.info?.time?.created ?? message.createdAt ?? message.timestamp ?? message.created
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw
+  if (typeof raw === "string" && raw.length > 0) {
+    const parsed = Date.parse(raw)
+    return Number.isNaN(parsed) ? undefined : parsed
+  }
+  return undefined
+}
+
+/**
+ * N48: persistent watermark of the transcript state before a resumed run.
+ * Uses message IDs/timestamps (never an index, which compaction rewrites).
+ * Returns null when there is no identifiable prior message, which means every
+ * message observed afterwards is new output.
+ */
+export function captureRunOutputWatermark(response) {
+  const messages = contextData(response)
+  if (!Array.isArray(messages) || messages.length === 0) return null
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    const id = persistentMessageId(message)
+    const created = persistentMessageTime(message)
+    if (id === undefined && created === undefined) continue
+    return {
+      ...(id !== undefined ? { id } : {}),
+      ...(created !== undefined ? { created } : {}),
+    }
+  }
+  return null
+}
+
+function messagesAfterWatermark(messages, since) {
+  if (since === undefined || since === null) return messages
+  if (!since || typeof since !== "object") return []
+  const boundaryId = typeof since.id === "string" && since.id ? since.id : undefined
+  const boundaryCreated = typeof since.created === "number" && Number.isFinite(since.created) ? since.created : undefined
+  if (boundaryId !== undefined) {
+    let boundaryIndex = -1
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (persistentMessageId(messages[index]) === boundaryId) {
+        boundaryIndex = index
+        break
+      }
+    }
+    if (boundaryIndex !== -1) {
+      return messages.slice(boundaryIndex + 1).filter((message) => persistentMessageId(message) !== boundaryId)
+    }
+  }
+  if (boundaryCreated !== undefined) {
+    return messages.filter((message) => {
+      const created = persistentMessageTime(message)
+      return created !== undefined && created > boundaryCreated
+    })
+  }
+  return []
+}
+
+export function completedChildText(response, since) {
   const messages = contextData(response)
   if (!Array.isArray(messages)) return ""
-  const assistant = [...messages].reverse().find((message) => message?.type === "assistant")
+  const selected = messagesAfterWatermark(messages, since)
+  const assistant = [...selected].reverse().find((message) => message?.type === "assistant")
   const text = assistant?.content
     ?.filter((part) => part?.type === "text" && typeof part.text === "string")
     .map((part) => part.text.trim())
@@ -212,6 +280,17 @@ export async function delegateNamedAgent({ client, location, agent, prompt, back
 export async function resumeDelegatedSession({ client, sessionID, prompt, background = false, signal, abortChild }) {
   const sessions = sessionApi(client)
   if (signal?.aborted) throw new Error("Continuation interrupted before prompt")
+  // N48: capture the persistent transcript watermark BEFORE prompt/wait, so the
+  // resumed run can only report messages produced after this boundary.
+  let runOutputSince = null
+  if (typeof sessions.context === "function") {
+    try {
+      runOutputSince = captureRunOutputWatermark(await sessions.context({ sessionID }))
+    } catch (error) {
+      console.error(`[oh-my-rigel] resume watermark read failed: session=${sessionID}; ${error instanceof Error ? error.message : String(error)}`)
+      runOutputSince = {}
+    }
+  }
   await sessions.prompt({ sessionID, text: childTaskPrompt(prompt), resume: true })
   if (background) return { sessionID, background }
   if (typeof sessions.wait !== "function" || typeof sessions.context !== "function") {
@@ -239,7 +318,13 @@ export async function resumeDelegatedSession({ client, sessionID, prompt, backgr
     signal?.removeEventListener?.("abort", onAbort)
   }
   if (signal?.aborted) throw new Error("Continuation interrupted")
-  return { sessionID, background, result: completedChildText(await sessions.context({ sessionID })) }
+  const result = completedChildText(await sessions.context({ sessionID }), runOutputSince)
+  if (!result) {
+    const error = new Error("OpenCode V2 resumed child produced no new output")
+    error.code = "resume-no-new-output"
+    throw error
+  }
+  return { sessionID, background, result }
 }
 
 export async function delegateNamedAgentFromClients({ clients, ...input }) {
