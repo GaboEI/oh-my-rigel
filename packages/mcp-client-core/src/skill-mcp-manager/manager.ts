@@ -14,6 +14,7 @@ import type {
 
 export interface SkillMcpClientOptions {
   cdpUrl?: string
+  signal?: AbortSignal
 }
 
 export function buildSkillMcpClientKey(info: SkillMcpClientInfo, options?: SkillMcpClientOptions): string {
@@ -36,6 +37,39 @@ function withInjectedCdpEndpoint(
   const configWithCdpEndpoint = structuredClone(config)
   configWithCdpEndpoint.args = [...(configWithCdpEndpoint.args ?? []), "--cdp-endpoint", options.cdpUrl]
   return configWithCdpEndpoint
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) {
+    return
+  }
+  throw abortReason(signal)
+}
+
+async function runAbortable<T>(
+  signal: AbortSignal | undefined,
+  work: () => Promise<T>
+): Promise<T> {
+  if (!signal) {
+    return await work()
+  }
+  throwIfAborted(signal)
+  let onAbort: (() => void) | undefined
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      onAbort = () => reject(abortReason(signal))
+      signal.addEventListener("abort", onAbort, { once: true })
+      work().then(resolve, reject)
+    })
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort)
+    }
+  }
 }
 
 export class SkillMcpManager {
@@ -110,15 +144,15 @@ export class SkillMcpManager {
     args: Record<string, unknown>,
     options?: SkillMcpClientOptions
   ): Promise<unknown> {
-    return await this.withOperationRetry(info, context.config, options, async (client) => {
-      const result = await client.callTool({ name, arguments: args })
+    return await this.withOperationRetry(info, context.config, options, async (client, signal) => {
+      const result = await client.callTool({ name, arguments: args }, undefined, { signal })
       return result.content
     })
   }
 
   async readResource(info: SkillMcpClientInfo, context: SkillMcpServerContext, uri: string, options?: SkillMcpClientOptions): Promise<unknown> {
-    return await this.withOperationRetry(info, context.config, options, async (client) => {
-      const result = await client.readResource({ uri })
+    return await this.withOperationRetry(info, context.config, options, async (client, signal) => {
+      const result = await client.readResource({ uri }, { signal })
       return result.contents
     })
   }
@@ -130,8 +164,8 @@ export class SkillMcpManager {
     args: Record<string, string>,
     options?: SkillMcpClientOptions
   ): Promise<unknown> {
-    return await this.withOperationRetry(info, context.config, options, async (client) => {
-      const result = await client.getPrompt({ name, arguments: args })
+    return await this.withOperationRetry(info, context.config, options, async (client, signal) => {
+      const result = await client.getPrompt({ name, arguments: args }, { signal })
       return result.messages
     })
   }
@@ -140,55 +174,93 @@ export class SkillMcpManager {
     info: SkillMcpClientInfo,
     config: ClaudeCodeMcpServer,
     options: SkillMcpClientOptions | undefined,
-    operation: (client: McpClient) => Promise<T>
+    operation: (client: McpClient, signal: AbortSignal | undefined) => Promise<T>
   ): Promise<T> {
-    const maxRetries = 3
-    let lastError: Error | null = null
-    const refreshAttempted = new Set<string>()
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        const client = await this.getOrCreateClientWithRetry(info, config, options)
-        return await operation(client)
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error))
-        const errorMessage = lastError.message.toLowerCase()
-
-        const stepUpHandled = await handleStepUpIfNeeded({
-          error: lastError,
-          config,
-          authProviders: this.state.authProviders,
-          createOAuthProvider: this.state.createOAuthProvider,
-        })
-        if (stepUpHandled) {
-          await forceReconnect(this.state, this.getClientKey(info, options))
-          continue
+    const callerSignal = options?.signal
+    throwIfAborted(callerSignal)
+    const requestController = callerSignal ? new AbortController() : undefined
+    const requestSignal = requestController?.signal
+    const forwardAbort = callerSignal && requestController
+      ? () => {
+          if (!requestController.signal.aborted) {
+            requestController.abort(abortReason(callerSignal))
+          }
         }
-
-        const postRequestRefreshHandled = await handlePostRequestAuthError({
-          error: lastError,
-          config,
-          authProviders: this.state.authProviders,
-          createOAuthProvider: this.state.createOAuthProvider,
-          refreshAttempted,
-        })
-        if (postRequestRefreshHandled) {
-          continue
-        }
-
-        if (!errorMessage.includes("not connected")) {
-          throw lastError
-        }
-
-        if (attempt === maxRetries) {
-          throw new Error(`Failed after ${maxRetries} reconnection attempts: ${lastError.message}`)
-        }
-
-        await forceReconnect(this.state, this.getClientKey(info, options))
-      }
+      : undefined
+    if (callerSignal && forwardAbort) {
+      callerSignal.addEventListener("abort", forwardAbort, { once: true })
     }
 
-    throw lastError ?? new Error("Operation failed with unknown error")
+    try {
+      const maxRetries = 3
+      let lastError: Error | null = null
+      const refreshAttempted = new Set<string>()
+
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        throwIfAborted(callerSignal)
+        try {
+          return await runAbortable(requestSignal, async () => {
+            const client = await this.getOrCreateClientWithRetry(info, config, options)
+            throwIfAborted(callerSignal)
+            return await operation(client, requestSignal)
+          })
+        } catch (error) {
+          throwIfAborted(callerSignal)
+          const failedError = error instanceof Error ? error : new Error(String(error))
+          lastError = failedError
+          const errorMessage = failedError.message.toLowerCase()
+
+          const stepUpHandled = await runAbortable(requestSignal, () =>
+            handleStepUpIfNeeded({
+              error: failedError,
+              config,
+              authProviders: this.state.authProviders,
+              createOAuthProvider: this.state.createOAuthProvider,
+            })
+          )
+          throwIfAborted(callerSignal)
+          if (stepUpHandled) {
+            await runAbortable(requestSignal, () => forceReconnect(this.state, this.getClientKey(info, options)))
+            throwIfAborted(callerSignal)
+            continue
+          }
+
+          const postRequestRefreshHandled = await runAbortable(requestSignal, () =>
+            handlePostRequestAuthError({
+              error: failedError,
+              config,
+              authProviders: this.state.authProviders,
+              createOAuthProvider: this.state.createOAuthProvider,
+              refreshAttempted,
+            })
+          )
+          throwIfAborted(callerSignal)
+          if (postRequestRefreshHandled) {
+            continue
+          }
+
+          if (!errorMessage.includes("not connected")) {
+            throwIfAborted(callerSignal)
+            throw lastError
+          }
+
+          if (attempt === maxRetries) {
+            throwIfAborted(callerSignal)
+            throw new Error(`Failed after ${maxRetries} reconnection attempts: ${lastError.message}`)
+          }
+
+          throwIfAborted(callerSignal)
+          await runAbortable(requestSignal, () => forceReconnect(this.state, this.getClientKey(info, options)))
+          throwIfAborted(callerSignal)
+        }
+      }
+
+      throw lastError ?? new Error("Operation failed with unknown error")
+    } finally {
+      if (callerSignal && forwardAbort) {
+        callerSignal.removeEventListener("abort", forwardAbort)
+      }
+    }
   }
 
   private async getOrCreateClientWithRetry(

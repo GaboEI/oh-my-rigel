@@ -31,7 +31,7 @@ You called a search/fetch tool directly without leveraging specialized agents.
 RECOMMENDED: Use task with explore/librarian agents for better results:
 
 \`\`\`
-// Parallel exploration - fire multiple agents simultaneously
+// Parallel read-only exploration - fire multiple explore/librarian agents simultaneously
 task(subagent_type="explore", load_skills=[], prompt="Find all files matching pattern X")
 task(subagent_type="explore", load_skills=[], prompt="Search for implementation of Y")
 task(subagent_type="librarian", load_skills=[], prompt="Lookup documentation for Z")
@@ -46,5 +46,7 @@ WHY:
 - Specialized agents have domain expertise
 - Reduces context window usage in main session
 
-ALWAYS prefer: Multiple parallel task calls > Direct tool calls
+PARALLELISM:
+- Parallel task calls are for independent read-only exploration (searching, reading, fetching docs). Prefer multiple parallel explore/librarian agents over direct search tool calls.
+- Mutations must be serialized: one writer at a time. Only parallelize writes with disjoint write scopes, on an isolated worktree/branch, and with clear ownership.
 `;

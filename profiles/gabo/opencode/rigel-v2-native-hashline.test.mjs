@@ -7,6 +7,7 @@ import {
   HASHLINE_DICT,
   NIBBLE_STR,
   HashlineMismatchError,
+  applyHashlineEdits,
   canCreateFromMissingFile,
   computeLegacyLineHash,
   computeLineHash,
@@ -106,6 +107,43 @@ describe("Rigel native V2 hashline", () => {
     describe("#when formatHashLines tags multi-line content", () => {
       test("#then every line carries its own LINE#ID tag", () => {
         expect(formatHashLines("a\nb")).toBe(`${formatHashLine(1, "a")}\n${formatHashLine(2, "b")}`)
+      })
+    })
+  })
+
+  describe("#given replace and append target the same line", () => {
+    const content = "line 1\nline 2\nline 3"
+    const lines = content.split("\n")
+    const anchor = (line) => `${line}#${computeLineHash(line, lines[line - 1])}`
+
+    describe("#when replace spans line 2 and append targets line 2", () => {
+      test("#then the append lands after the full replacement", () => {
+        const result = applyHashlineEdits(content, [
+          { op: "replace", pos: anchor(2), end: anchor(2), lines: ["new 2a", "new 2b"] },
+          { op: "append", pos: anchor(2), lines: "after line 2" },
+        ])
+
+        expect(result).toBe("line 1\nnew 2a\nnew 2b\nafter line 2\nline 3")
+      })
+    })
+
+    describe("#when only the multiline replace runs", () => {
+      test("#then line 2 expands to the replacement lines", () => {
+        const result = applyHashlineEdits(content, [
+          { op: "replace", pos: anchor(2), end: anchor(2), lines: ["new 2a", "new 2b"] },
+        ])
+
+        expect(result).toBe("line 1\nnew 2a\nnew 2b\nline 3")
+      })
+    })
+
+    describe("#when only the append runs", () => {
+      test("#then the new line follows line 2", () => {
+        const result = applyHashlineEdits(content, [
+          { op: "append", pos: anchor(2), lines: "after line 2" },
+        ])
+
+        expect(result).toBe("line 1\nline 2\nafter line 2\nline 3")
       })
     })
   })

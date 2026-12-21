@@ -140,6 +140,29 @@ function rpcError(message) {
   return error
 }
 
+function abortReason(signal) {
+  return signal?.reason !== undefined ? signal.reason : rpcError("MCP request cancelled")
+}
+
+function runWithAbort(signal, work) {
+  if (!signal) return work()
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal))
+    signal.addEventListener("abort", onAbort, { once: true })
+    work().then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 export function resolveRequestTimeoutMs(config) {
   const timeout = typeof config === "number" ? config : config?.timeout
   if (typeof timeout !== "number" || !Number.isFinite(timeout)) return undefined
@@ -208,23 +231,43 @@ export function createStdioMcpClient({ command, args = [], env, cwd, timeout, gr
     child.stdin.write(`${JSON.stringify(payload)}\n`)
   }
 
-  function request(method, params) {
+  function request(method, params, options = {}) {
+    const signal = options?.signal
+    if (signal?.aborted) return Promise.reject(abortReason(signal))
     if (closed) return Promise.reject(rpcError("MCP stdio client is closed"))
     const id = nextId
     nextId += 1
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let timer
+      let onAbort
+      let settled = false
+      const cleanup = () => {
+        clearTimeout(timer)
+        if (onAbort) signal?.removeEventListener?.("abort", onAbort)
+      }
+      const settle = (callback, value) => {
+        if (settled) return
+        settled = true
+        cleanup()
         pending.delete(id)
-        reject(rpcError(`MCP request timed out: ${method}`))
+        callback(value)
+      }
+      timer = setTimeout(() => {
+        settle(reject, rpcError(`MCP request timed out: ${method}`))
       }, requestTimeoutMs)
       pending.set(id, {
-        resolve: (value) => { clearTimeout(timer); resolve(value) },
-        reject: (error) => { clearTimeout(timer); reject(error) },
+        resolve: (value) => settle(resolve, value),
+        reject: (error) => settle(reject, error),
       })
+      if (signal) {
+        onAbort = () => {
+          settle(reject, abortReason(signal))
+          notify("notifications/cancelled", { requestId: id, reason: String(signal.reason) })
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+      }
       try { send({ jsonrpc: "2.0", id, method, params }) } catch (error) {
-        clearTimeout(timer)
-        pending.delete(id)
-        reject(error)
+        settle(reject, error)
       }
     })
   }
@@ -240,11 +283,11 @@ export function createStdioMcpClient({ command, args = [], env, cwd, timeout, gr
       notify("notifications/initialized", {})
     },
     listTools: async () => (await request("tools/list", {})).tools ?? [],
-    callTool: async ({ name, arguments: toolArgs }) => await request("tools/call", { name, arguments: toolArgs ?? {} }),
+    callTool: async ({ name, arguments: toolArgs }, options) => await request("tools/call", { name, arguments: toolArgs ?? {} }, options),
     listResources: async () => (await request("resources/list", {})).resources ?? [],
-    readResource: async ({ uri }) => await request("resources/read", { uri }),
+    readResource: async ({ uri }, options) => await request("resources/read", { uri }, options),
     listPrompts: async () => (await request("prompts/list", {})).prompts ?? [],
-    getPrompt: async ({ name, arguments: promptArgs }) => await request("prompts/get", { name, arguments: promptArgs ?? {} }),
+    getPrompt: async ({ name, arguments: promptArgs }, options) => await request("prompts/get", { name, arguments: promptArgs ?? {} }, options),
     async close() {
       closed = true
       try { child.kill() } catch { /* already gone */ }
@@ -261,14 +304,25 @@ export function createHttpMcpClient({ url, headers = {}, fetchImpl = fetch, time
   let protocolVersion = "2024-11-05"
   const baseHeaders = { accept: "application/json, text/event-stream", "content-type": "application/json", ...headers }
 
-  async function post(payload) {
+  async function post(payload, options = {}) {
+    const externalSignal = options?.signal
+    if (externalSignal?.aborted) throw abortReason(externalSignal)
     const controller = new AbortController()
     let timer
+    let onAbort
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
         reject(rpcError(`MCP request timed out: ${payload.method ?? "notification"}`))
         controller.abort()
       }, requestTimeoutMs)
+    })
+    const abortPromise = new Promise((_, reject) => {
+      if (!externalSignal) return
+      onAbort = () => {
+        controller.abort(externalSignal.reason)
+        reject(abortReason(externalSignal))
+      }
+      externalSignal.addEventListener("abort", onAbort, { once: true })
     })
     const work = (async () => {
       const response = await fetchImpl(url, {
@@ -292,20 +346,22 @@ export function createHttpMcpClient({ url, headers = {}, fetchImpl = fetch, time
       try { return JSON.parse(body) } catch { return null }
     })()
     try {
-      return await Promise.race([work, timeoutPromise])
+      return await Promise.race([work, timeoutPromise, abortPromise])
     } catch (error) {
+      if (externalSignal?.aborted) throw abortReason(externalSignal)
       if (controller.signal.aborted && !(error instanceof Error && error.name === "SkillMcpError")) {
         throw rpcError(`MCP request timed out: ${payload.method ?? "notification"}`)
       }
       throw error
     } finally {
       clearTimeout(timer)
+      if (onAbort) externalSignal.removeEventListener("abort", onAbort)
     }
   }
 
-  async function request(method, params) {
+  async function request(method, params, options) {
     const id = Math.floor(Math.random() * 1e9)
-    const message = await post({ jsonrpc: "2.0", id, method, params })
+    const message = await post({ jsonrpc: "2.0", id, method, params }, options)
     if (message?.error) throw rpcError(message.error.message ?? JSON.stringify(message.error))
     return message?.result ?? {}
   }
@@ -318,11 +374,11 @@ export function createHttpMcpClient({ url, headers = {}, fetchImpl = fetch, time
       await post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })
     },
     listTools: async () => (await request("tools/list", {})).tools ?? [],
-    callTool: async ({ name, arguments: toolArgs }) => await request("tools/call", { name, arguments: toolArgs ?? {} }),
+    callTool: async ({ name, arguments: toolArgs }, options) => await request("tools/call", { name, arguments: toolArgs ?? {} }, options),
     listResources: async () => (await request("resources/list", {})).resources ?? [],
-    readResource: async ({ uri }) => await request("resources/read", { uri }),
+    readResource: async ({ uri }, options) => await request("resources/read", { uri }, options),
     listPrompts: async () => (await request("prompts/list", {})).prompts ?? [],
-    getPrompt: async ({ name, arguments: promptArgs }) => await request("prompts/get", { name, arguments: promptArgs ?? {} }),
+    getPrompt: async ({ name, arguments: promptArgs }, options) => await request("prompts/get", { name, arguments: promptArgs ?? {} }, options),
     async close() {
       if (!sessionID) return
       try { await fetchImpl(url, { method: "DELETE", headers: { ...baseHeaders, "mcp-session-id": sessionID } }) } catch { /* best effort */ }
@@ -348,7 +404,7 @@ export function createSkillMcpManager({ createClient, fetchImpl, storage, envGra
       // (PKCE + DCR + step-up); plain HTTP servers keep the unauthenticated
       // client. V1 parity: `skill-mcp-manager/oauth-handler.ts`.
       if (isOAuthConfigured(resolved)) {
-        return createOAuthHttpMcpClient({ url: resolved.url, oauth: resolved.oauth, headers: resolved.headers, fetchImpl, storage })
+        return createOAuthHttpMcpClient({ url: resolved.url, oauth: resolved.oauth, headers: resolved.headers, fetchImpl, storage, timeout })
       }
       return createHttpMcpClient({ url: resolved.url, headers: resolved.headers, fetchImpl, timeout })
     }
@@ -357,10 +413,30 @@ export function createSkillMcpManager({ createClient, fetchImpl, storage, envGra
 
   async function connect(key, config, options, info) {
     if (clients.has(key)) return clients.get(key).client
-    if (pending.has(key)) return await pending.get(key)
+    if (pending.has(key)) {
+      try {
+        return await pending.get(key)
+      } catch (error) {
+        if (options?.signal?.aborted) throw abortReason(options.signal)
+        if (error?.connectionAborted) {
+          if (clients.has(key)) return clients.get(key).client
+          return await connect(key, config, options, info)
+        }
+        throw error
+      }
+    }
     const promise = (async () => {
       const client = clientFactory(config, options, info)
-      await client.initialize()
+      try {
+        await client.initialize(options)
+      } catch (error) {
+        if (options?.signal?.aborted) {
+          const aborted = new Error("MCP connection initialization was aborted")
+          aborted.connectionAborted = true
+          throw aborted
+        }
+        throw error
+      }
       clients.set(key, { client, lastUsedAt: Date.now() })
       pending.delete(key)
       return client
@@ -379,14 +455,21 @@ export function createSkillMcpManager({ createClient, fetchImpl, storage, envGra
 
   async function withClient(info, config, options, operation) {
     const key = buildSkillMcpClientKey(info, options)
+    const signal = options?.signal
+    if (signal?.aborted) throw abortReason(signal)
     let lastError
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (signal?.aborted) throw abortReason(signal)
       try {
-        const client = await connect(key, config, options, info)
-        const result = await operation(client)
+        const result = await runWithAbort(signal, async () => {
+          const client = await connect(key, config, options, info)
+          if (signal?.aborted) throw abortReason(signal)
+          return await operation(client, options)
+        })
         touch(key)
         return result
       } catch (error) {
+        if (signal?.aborted) throw abortReason(signal)
         lastError = error instanceof Error ? error : rpcError(String(error))
         if (!lastError.message.toLowerCase().includes("not connected")) throw lastError
         const entry = clients.get(key)
@@ -400,15 +483,24 @@ export function createSkillMcpManager({ createClient, fetchImpl, storage, envGra
   return {
     async listTools(info, config, options) { return await withClient(info, config, options, (client) => client.listTools()) },
     async callTool(info, config, name, args, options) {
-      return await withClient(info, config, options, async (client) => (await client.callTool({ name, arguments: args })).content)
+      return await withClient(info, config, options, async (client, requestOptions) => {
+        const signalOptions = { signal: requestOptions?.signal }
+        return (await client.callTool({ name, arguments: args }, signalOptions)).content
+      })
     },
     async listResources(info, config, options) { return await withClient(info, config, options, (client) => client.listResources()) },
     async readResource(info, config, uri, options) {
-      return await withClient(info, config, options, async (client) => (await client.readResource({ uri })).contents)
+      return await withClient(info, config, options, async (client, requestOptions) => {
+        const signalOptions = { signal: requestOptions?.signal }
+        return (await client.readResource({ uri }, signalOptions)).contents
+      })
     },
     async listPrompts(info, config, options) { return await withClient(info, config, options, (client) => client.listPrompts()) },
     async getPrompt(info, config, name, args, options) {
-      return await withClient(info, config, options, async (client) => (await client.getPrompt({ name, arguments: args })).messages)
+      return await withClient(info, config, options, async (client, requestOptions) => {
+        const signalOptions = { signal: requestOptions?.signal }
+        return (await client.getPrompt({ name, arguments: args }, signalOptions)).messages
+      })
     },
     isConnected(info, options) { return clients.has(buildSkillMcpClientKey(info, options)) },
     connectedKeys() { return Array.from(clients.keys()) },
@@ -568,16 +660,17 @@ export function createSkillMcpToolDefinition({ manager, getSkills, getSessionID 
       if (!sessionID) throw new Error("No active session available for skill MCP call.")
       const info = { serverName: args.mcp_name, skillName: found.skill.name, sessionID, scope: found.skill.scope, directory: toolContext?.directory }
       const parsedArgs = parseSkillMcpArguments(args.arguments)
-      const cdpOptions = args.cdp_url ? { cdpUrl: args.cdp_url } : undefined
+      const signal = toolContext?.signal ?? toolContext?.abortSignal ?? toolContext?.abort
+      const requestOptions = { ...(args.cdp_url ? { cdpUrl: args.cdp_url } : {}), signal }
       let output
       if (operation.type === "tool") {
-        output = JSON.stringify(await manager.callTool(info, found.config, operation.name, parsedArgs, cdpOptions), null, 2)
+        output = JSON.stringify(await manager.callTool(info, found.config, operation.name, parsedArgs, requestOptions), null, 2)
       } else if (operation.type === "resource") {
-        output = JSON.stringify(await manager.readResource(info, found.config, operation.name, cdpOptions), null, 2)
+        output = JSON.stringify(await manager.readResource(info, found.config, operation.name, requestOptions), null, 2)
       } else {
         const stringArgs = {}
         for (const [key, value] of Object.entries(parsedArgs)) stringArgs[key] = String(value)
-        output = JSON.stringify(await manager.getPrompt(info, found.config, operation.name, stringArgs, cdpOptions), null, 2)
+        output = JSON.stringify(await manager.getPrompt(info, found.config, operation.name, stringArgs, requestOptions), null, 2)
       }
       return applyGrepFilter(output, args.grep)
     },

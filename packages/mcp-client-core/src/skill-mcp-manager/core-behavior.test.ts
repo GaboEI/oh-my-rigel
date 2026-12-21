@@ -53,12 +53,17 @@ describe("skill MCP core behavior", () => {
     expect(redacted).not.toContain("xoxp-1234567890-1234567890-1234567890")
   })
 
-  it("#given CDP option #when building key #then session skill and server isolation is preserved", () => {
+  it("#given CDP and signal options #when building key #then session skill and server isolation is preserved and signal is excluded", () => {
     // given
     const info = { sessionID: "ses_1", skillName: "skill-a", serverName: "server-a" }
+    const signal = new AbortController().signal
 
     expect(buildSkillMcpClientKey(info)).toBe("ses_1:skill-a:server-a")
+    expect(buildSkillMcpClientKey(info, { signal })).toBe("ses_1:skill-a:server-a")
     expect(buildSkillMcpClientKey(info, { cdpUrl: "ws://127.0.0.1/devtools" })).toBe(
+      "ses_1:skill-a:server-a::cdp=ws://127.0.0.1/devtools",
+    )
+    expect(buildSkillMcpClientKey(info, { cdpUrl: "ws://127.0.0.1/devtools", signal })).toBe(
       "ses_1:skill-a:server-a::cdp=ws://127.0.0.1/devtools",
     )
   })

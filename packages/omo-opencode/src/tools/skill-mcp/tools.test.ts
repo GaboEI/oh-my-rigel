@@ -231,7 +231,7 @@ describe("skill_mcp tool", () => {
         expect.any(Object),
         "browser_navigate",
         { url: "https://example.com" },
-        { cdpUrl: "http://localhost:9222" },
+        { cdpUrl: "http://localhost:9222", signal: mockContext.abort },
       )
     })
 
@@ -262,7 +262,55 @@ describe("skill_mcp tool", () => {
         expect.any(Object),
         "browser_navigate",
         { url: "https://example.com" },
-        undefined,
+        { signal: mockContext.abort },
+      )
+    })
+  })
+
+  describe("request cancellation", () => {
+    it("passes the tool abort signal to callTool, readResource and getPrompt", async () => {
+      // given
+      loadedSkills = [
+        createMockSkillWithMcp("test-skill", {
+          "test-server": { command: "echo", args: ["test"] },
+        }),
+      ]
+      const controller = new AbortController()
+      const abortContext: ToolContext = { ...mockContext, abort: controller.signal }
+      const callToolSpy = spyOn(manager, "callTool").mockResolvedValue([] as never)
+      const readResourceSpy = spyOn(manager, "readResource").mockResolvedValue([] as never)
+      const getPromptSpy = spyOn(manager, "getPrompt").mockResolvedValue([] as never)
+      const tool = createSkillMcpTool({
+        manager,
+        getLoadedSkills: () => loadedSkills,
+        getSessionID: () => sessionID,
+      })
+
+      // when
+      await tool.execute({ mcp_name: "test-server", tool_name: "t" }, abortContext)
+      await tool.execute({ mcp_name: "test-server", resource_name: "mem://notes" }, abortContext)
+      await tool.execute({ mcp_name: "test-server", prompt_name: "summarize" }, abortContext)
+
+      // then
+      expect(callToolSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ serverName: "test-server" }),
+        expect.any(Object),
+        "t",
+        {},
+        { signal: controller.signal },
+      )
+      expect(readResourceSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ serverName: "test-server" }),
+        expect.any(Object),
+        "mem://notes",
+        { signal: controller.signal },
+      )
+      expect(getPromptSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ serverName: "test-server" }),
+        expect.any(Object),
+        "summarize",
+        {},
+        { signal: controller.signal },
       )
     })
   })
@@ -291,7 +339,7 @@ describe("skill_mcp tool", () => {
         expect.any(Object),
         "some-tool",
         {},
-        undefined,
+        { signal: mockContext.abort },
       )
     })
 
@@ -318,7 +366,7 @@ describe("skill_mcp tool", () => {
         expect.any(Object),
         "some-tool",
         {},
-        undefined,
+        { signal: mockContext.abort },
       )
     })
   })

@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { getEventListeners } from "node:events"
 import {
   applyGrepFilter,
+  buildSkillMcpClientKey,
   createCleanMcpEnvironment,
   createSkillMcpManager,
   createSkillMcpToolDefinition,
@@ -36,14 +38,20 @@ function writeStdioServer() {
   const root = makeRoot()
   const serverPath = path.join(root, "fixture-mcp-server.mjs")
   fs.writeFileSync(serverPath, `
+import fs from "node:fs"
 import readline from "node:readline"
 const rl = readline.createInterface({ input: process.stdin })
+let cancelMarker = null
 function send(message) { process.stdout.write(JSON.stringify(message) + "\\n") }
 rl.on("line", (line) => {
   let message
   try { message = JSON.parse(line) } catch { return }
   if (message.method === "initialize") {
     return send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fixture", version: "1.0.0" } } })
+  }
+  if (message.method === "notifications/cancelled") {
+    if (cancelMarker) fs.writeFileSync(cancelMarker, JSON.stringify(message.params ?? {}), "utf8")
+    return
   }
   if (typeof message.id === "undefined") return
   let result = {}
@@ -56,7 +64,12 @@ rl.on("line", (line) => {
         result = { content: [{ type: "text", text: JSON.stringify(values) }] }
         break
       }
-      if (message.params.name === "hang") return
+      if (message.params.name === "hang") {
+        const args = message.params.arguments ?? {}
+        if (typeof args.marker === "string") fs.writeFileSync(args.marker, "started", "utf8")
+        if (typeof args.cancelMarker === "string") cancelMarker = args.cancelMarker
+        return
+      }
       result = { content: [{ type: "text", text: "echo:" + JSON.stringify(message.params.arguments) }] }; break
     case "resources/list": result = { resources: [{ uri: "mem://notes", name: "notes" }] }; break
     case "resources/read": result = { contents: [{ uri: message.params.uri, text: "RESOURCE_BODY" }] }; break
@@ -68,6 +81,41 @@ rl.on("line", (line) => {
 })
 `, "utf8")
   return serverPath
+}
+
+function hasFileContent(filePath) {
+  try {
+    return fs.statSync(filePath).size > 0
+  } catch {
+    return false
+  }
+}
+
+function waitForFile(filePath, label) {
+  if (hasFileContent(filePath)) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let watcher
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      watcher?.close()
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      watcher?.close()
+      reject(new Error(`timed out waiting for ${label}`))
+    }, 3_000)
+    watcher = fs.watch(path.dirname(filePath), (_event, filename) => {
+      if (filename !== path.basename(filePath)) return
+      if (!hasFileContent(filePath)) return
+      finish()
+    })
+    if (hasFileContent(filePath)) finish()
+  })
 }
 
 function stdioConfig(serverPath) {
@@ -286,6 +334,89 @@ describe("#given a real Streamable HTTP MCP server", () => {
     expect(requests.every((request) => request.authorization === "Bearer persisted-access")).toBe(true)
     await manager.disconnectAll()
   })
+
+  test("#when an OAuth MCP call is aborted mid-flight #then it rejects with the reason without closing the shared client", async () => {
+    let releaseStarted
+    const startedPromise = new Promise((resolve) => { releaseStarted = resolve })
+    let deletes = 0
+    let toolCalls = 0
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "DELETE") {
+          deletes += 1
+          return new Response(null, { status: 204 })
+        }
+        if (request.headers.get("authorization") !== "Bearer persisted-access") return new Response("unauthorized", { status: 401 })
+        const payload = await request.json()
+        if (typeof payload.id === "undefined") return new Response(null, { status: 202 })
+        if (payload.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: payload.id, result: { protocolVersion: "2024-11-05" } })
+        }
+        if (payload.method === "tools/call") {
+          toolCalls += 1
+          if (payload.params.name === "slow") {
+            releaseStarted()
+            return await new Promise(() => {})
+          }
+          return Response.json({ jsonrpc: "2.0", id: payload.id, result: { content: [{ type: "text", text: "oauth-after-cancel" }] } })
+        }
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result: {} })
+      },
+    })
+    runningServers.push(server)
+    const url = `http://127.0.0.1:${server.port}/mcp`
+    const entries = new Map([[tokenStorageKey(url), { accessToken: "persisted-access", expiresAt: Math.floor(Date.now() / 1000) + 3600 }]])
+    const storage = { get: async (key) => entries.get(key), set: async (key, value) => entries.set(key, value) }
+    const manager = createSkillMcpManager({ storage })
+    const config = { type: "http", url, oauth: { clientId: "unused" } }
+    const controller = new AbortController()
+    const reason = new Error("oauth manager cancel")
+
+    const call = manager.callTool(info("ses_oauth_cancel"), config, "slow", {}, { signal: controller.signal })
+    await startedPromise
+    controller.abort(reason)
+
+    await expect(call).rejects.toBe(reason)
+    expect(toolCalls).toBe(1)
+    expect(deletes).toBe(0)
+    expect(manager.isConnected(info("ses_oauth_cancel"))).toBe(true)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+    const next = await manager.callTool(info("ses_oauth_cancel"), config, "echo", {})
+    expect(next[0].text).toBe("oauth-after-cancel")
+    await manager.disconnectAll()
+  })
+
+  test("#when an OAuth server hangs #then the resolved config timeout is passed to the OAuth client as the ceiling", async () => {
+    let toolCalls = 0
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "DELETE") return new Response(null, { status: 204 })
+        if (request.headers.get("authorization") !== "Bearer persisted-access") return new Response("unauthorized", { status: 401 })
+        const payload = await request.json()
+        if (typeof payload.id === "undefined") return new Response(null, { status: 202 })
+        if (payload.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: payload.id, result: { protocolVersion: "2024-11-05" } })
+        }
+        if (payload.method === "tools/call") {
+          toolCalls += 1
+          return await new Promise(() => {})
+        }
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result: {} })
+      },
+    })
+    runningServers.push(server)
+    const url = `http://127.0.0.1:${server.port}/mcp`
+    const entries = new Map([[tokenStorageKey(url), { accessToken: "persisted-access", expiresAt: Math.floor(Date.now() / 1000) + 3600 }]])
+    const storage = { get: async (key) => entries.get(key), set: async (key, value) => entries.set(key, value) }
+    const manager = createSkillMcpManager({ storage })
+    const config = { type: "http", url, oauth: { clientId: "unused" }, timeout: 40 }
+
+    await expect(manager.callTool(info("ses_oauth_timeout"), config, "slow", {})).rejects.toThrow("timed out")
+    expect(toolCalls).toBe(1)
+    await manager.disconnectAll()
+  })
 })
 
 describe("#given the skill_mcp tool definition", () => {
@@ -308,6 +439,221 @@ describe("#given the skill_mcp tool definition", () => {
     const skills = [{ name: "demo", scope: "project", mcpConfig: { echo: { type: "stdio", command: process.execPath, args: [writeStdioServer()] } } }]
     const tool = createSkillMcpToolDefinition({ manager, getSkills: async () => skills })
     await expect(tool.execute({ mcp_name: "echo", tool_name: "echo" }, {})).rejects.toThrow("No active session")
+  })
+})
+
+describe("#given skill MCP cancellation", () => {
+  test("#when a call is cancelled before dispatch #then it rejects with the reason without creating a client", async () => {
+    let created = 0
+    const manager = createSkillMcpManager({
+      createClient: () => {
+        created += 1
+        throw new Error("must not create a client")
+      },
+    })
+    const controller = new AbortController()
+    const reason = new Error("cancelled before native call")
+    controller.abort(reason)
+    const config = { type: "http", url: "http://example.invalid/mcp" }
+
+    await expect(
+      manager.callTool(info("ses_pre_abort"), config, "echo", {}, { signal: controller.signal }),
+    ).rejects.toBe(reason)
+    expect(created).toBe(0)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  })
+
+  test("#when two concurrent calls share a client #then the signal is forwarded, keys ignore signal, and one abort keeps the other intact", async () => {
+    let created = 0
+    let started
+    const startedPromise = new Promise((resolve) => { started = resolve })
+    const calls = []
+    const client = {
+      closeCalls: 0,
+      async initialize() {},
+      async listTools() { return { tools: [] } },
+      async listResources() { return { resources: [] } },
+      async listPrompts() { return { prompts: [] } },
+      async callTool(params, options) {
+        calls.push({ params, options })
+        if (params.name === "slow") {
+          started()
+          return await new Promise(() => {})
+        }
+        return { content: [{ type: "text", text: `fast:${params.arguments?.id}` }] }
+      },
+      async readResource(params, options) {
+        calls.push({ params, options })
+        return { contents: [{ uri: params.uri, text: "resc" }] }
+      },
+      async getPrompt(params, options) {
+        calls.push({ params, options })
+        return { messages: [{ role: "user", content: { type: "text", text: `prompt:${params.name}` } }] }
+      },
+      async close() { this.closeCalls += 1 },
+    }
+    const manager = createSkillMcpManager({ createClient: () => { created += 1; return client } })
+    const config = { type: "http", url: "http://example.invalid/mcp" }
+    const slowController = new AbortController()
+    const fastController = new AbortController()
+    const reason = new Error("native cancel")
+
+    const slowCall = manager.callTool(info("ses_fake"), config, "slow", {}, { signal: slowController.signal })
+    await startedPromise
+    const fastResult = await manager.callTool(info("ses_fake"), config, "fast", { id: 2 }, { signal: fastController.signal })
+    slowController.abort(reason)
+
+    await expect(slowCall).rejects.toBe(reason)
+    expect(fastResult[0].text).toBe("fast:2")
+    expect(created).toBe(1)
+    expect(client.closeCalls).toBe(0)
+    expect(manager.isConnected(info("ses_fake"))).toBe(true)
+    expect(calls[0].options).toEqual({ signal: slowController.signal })
+    expect(calls[1].options).toEqual({ signal: fastController.signal })
+    expect(getEventListeners(slowController.signal, "abort")).toHaveLength(0)
+    expect(getEventListeners(fastController.signal, "abort")).toHaveLength(0)
+    expect(buildSkillMcpClientKey(info("ses_fake"), { signal: slowController.signal })).toBe("ses_fake:demo:echo")
+  })
+
+  test("#when a call is cancelled after completion #then the result is unaffected and the listener is removed", async () => {
+    const client = {
+      closeCalls: 0,
+      async initialize() {},
+      async listTools() { return { tools: [] } },
+      async listResources() { return { resources: [] } },
+      async listPrompts() { return { prompts: [] } },
+      async callTool(params, options) {
+        this.lastOptions = options
+        return { content: [{ type: "text", text: "done" }] }
+      },
+      async close() { this.closeCalls += 1 },
+    }
+    const manager = createSkillMcpManager({ createClient: () => client })
+    const config = { type: "http", url: "http://example.invalid/mcp" }
+    const controller = new AbortController()
+    const reason = new Error("late native cancel")
+
+    const result = await manager.callTool(info("ses_after"), config, "quick", {}, { signal: controller.signal })
+    expect(result[0].text).toBe("done")
+    expect(client.lastOptions).toEqual({ signal: controller.signal })
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+    controller.abort(reason)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+    await expect(
+      manager.callTool(info("ses_after"), config, "quick", {}, { signal: controller.signal }),
+    ).rejects.toBe(reason)
+    expect(client.closeCalls).toBe(0)
+  })
+
+  test("#when readResource and getPrompt run with a signal #then the same signal reaches the client", async () => {
+    const optionsSeen = []
+    const client = {
+      async initialize() {},
+      async listTools() { return { tools: [] } },
+      async listResources() { return { resources: [] } },
+      async listPrompts() { return { prompts: [] } },
+      async callTool() { return { content: [] } },
+      async readResource(params, options) { optionsSeen.push({ kind: "resource", params, options }); return { contents: [] } },
+      async getPrompt(params, options) { optionsSeen.push({ kind: "prompt", params, options }); return { messages: [] } },
+      async close() {},
+    }
+    const manager = createSkillMcpManager({ createClient: () => client })
+    const config = { type: "http", url: "http://example.invalid/mcp" }
+    const resourceController = new AbortController()
+    const promptController = new AbortController()
+
+    await manager.readResource(info("ses_res"), config, "mem://notes", { signal: resourceController.signal })
+    await manager.getPrompt(info("ses_res"), config, "summarize", { text: "hi" }, { signal: promptController.signal })
+
+    expect(optionsSeen[0]).toEqual({ kind: "resource", params: { uri: "mem://notes" }, options: { signal: resourceController.signal } })
+    expect(optionsSeen[1]).toEqual({ kind: "prompt", params: { name: "summarize", arguments: { text: "hi" } }, options: { signal: promptController.signal } })
+  })
+
+  test("#when a stdio call is cancelled mid-flight #then the reason propagates, cancellation is notified, and the shared client stays usable", async () => {
+    const manager = createSkillMcpManager()
+    const config = stdioConfig(writeStdioServer())
+    const root = makeRoot()
+    const marker = path.join(root, "started.flag")
+    const cancelMarker = path.join(root, "cancelled.flag")
+    await manager.callTool(info("ses_cancel_stdio"), config, "echo", { warm: true })
+    const controller = new AbortController()
+    const reason = new Error("stdio cancel mid-flight")
+
+    const started = waitForFile(marker, "stdio hang dispatch")
+    const cancellation = waitForFile(cancelMarker, "stdio cancellation notification")
+    const call = manager.callTool(
+      info("ses_cancel_stdio"),
+      config,
+      "hang",
+      { marker, cancelMarker },
+      { signal: controller.signal },
+    )
+    await started
+    controller.abort(reason)
+
+    await expect(call).rejects.toBe(reason)
+    await cancellation
+    expect(JSON.parse(fs.readFileSync(cancelMarker, "utf8")).reason).toContain("stdio cancel mid-flight")
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+    expect(manager.isConnected(info("ses_cancel_stdio"))).toBe(true)
+    const next = await manager.callTool(info("ses_cancel_stdio"), config, "echo", { after: "cancel" })
+    expect(next[0].text).toBe('echo:{"after":"cancel"}')
+    await manager.disconnectAll()
+  })
+
+  test("#when an HTTP call is cancelled mid-flight #then the reason propagates and a concurrent request succeeds", async () => {
+    let releaseStarted
+    const startedPromise = new Promise((resolve) => { releaseStarted = resolve })
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "DELETE") return new Response(null, { status: 204 })
+        const payload = await request.json()
+        if (typeof payload.id === "undefined") return new Response(null, { status: 202 })
+        if (payload.method === "tools/call" && payload.params.name === "slow") {
+          releaseStarted()
+          return await new Promise(() => {})
+        }
+        const result = payload.method === "tools/call"
+          ? { content: [{ type: "text", text: `http:${JSON.stringify(payload.params.arguments)}` }] }
+          : { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "http-cancel", version: "1.0.0" } }
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result })
+      },
+    })
+    runningServers.push(server)
+    const manager = createSkillMcpManager()
+    const config = { type: "http", url: `http://127.0.0.1:${server.port}/mcp` }
+    const slowController = new AbortController()
+    const fastController = new AbortController()
+    const reason = new Error("http cancel mid-flight")
+
+    const slowCall = manager.callTool(info("ses_cancel_http"), config, "slow", {}, { signal: slowController.signal })
+    await startedPromise
+    const fastResult = await manager.callTool(info("ses_cancel_http"), config, "fast", { id: 1 }, { signal: fastController.signal })
+    slowController.abort(reason)
+
+    await expect(slowCall).rejects.toBe(reason)
+    expect(fastResult[0].text).toBe('http:{"id":1}')
+    expect(manager.isConnected(info("ses_cancel_http"))).toBe(true)
+    expect(getEventListeners(slowController.signal, "abort")).toHaveLength(0)
+    expect(getEventListeners(fastController.signal, "abort")).toHaveLength(0)
+    const next = await manager.callTool(info("ses_cancel_http"), config, "fast", { after: "cancel" })
+    expect(next[0].text).toBe('http:{"after":"cancel"}')
+    await manager.disconnectAll()
+  })
+
+  test("#when the skill_mcp tool context is already aborted #then the tool rejects with the reason before calling the manager", async () => {
+    const manager = createSkillMcpManager()
+    const skills = [{ name: "demo", scope: "project", mcpConfig: { echo: { type: "stdio", command: process.execPath, args: [writeStdioServer()] } } }]
+    const tool = createSkillMcpToolDefinition({ manager, getSkills: async () => skills })
+    const controller = new AbortController()
+    const reason = new Error("tool context cancelled")
+    controller.abort(reason)
+
+    await expect(
+      tool.execute({ mcp_name: "echo", tool_name: "echo" }, { sessionID: "ses_tool_cancel", signal: controller.signal }),
+    ).rejects.toBe(reason)
+    expect(manager.connectedKeys()).toEqual([])
   })
 })
 

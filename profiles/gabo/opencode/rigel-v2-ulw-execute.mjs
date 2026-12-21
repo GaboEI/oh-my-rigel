@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
-import { reconcileStaleWorks } from "./rigel-v2-ulw-execute-boulder.mjs"
+import { reconcileStaleWorks, writeBoulderStateDetailed } from "./rigel-v2-ulw-execute-boulder.mjs"
 import { discoverPlans, findRecentSessionPlanPath, getPlanName, selectPlanByName } from "./rigel-v2-ulw-execute-plan.mjs"
 import { createPrDeliveryBlock, detectWorktree } from "./rigel-v2-ulw-execute-worktree.mjs"
 import { canonicalAgentKey } from "./rigel-v2-native-agent-order.mjs"
@@ -66,8 +66,13 @@ export function createBoulderState({ planPath, sessionID, agent, worktreePath, n
 }
 
 function writeState(directory, state) {
-  mkdirSync(join(directory, ".omo"), { recursive: true })
-  writeFileSync(boulderPath(directory), `${JSON.stringify(state, null, 2)}\n`)
+  const result = writeBoulderStateDetailed(directory, state)
+  if (!result.ok) {
+    const error = new Error(result.error.message)
+    error.code = result.error.code
+    error.path = result.error.path
+    throw error
+  }
 }
 
 function resumeState(directory, state, sessionID) {

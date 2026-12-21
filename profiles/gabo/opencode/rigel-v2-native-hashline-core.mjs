@@ -723,7 +723,7 @@ function arraysEqual(a, b) {
   return true
 }
 
-const EDIT_PRECEDENCE = { replace: 0, append: 1, prepend: 2 }
+const EDIT_PRECEDENCE = { append: 0, replace: 1, prepend: 2 }
 
 export function applyHashlineEditsWithReport(content, edits) {
   if (edits.length === 0) return { content, noopEdits: 0, deduplicatedEdits: 0 }

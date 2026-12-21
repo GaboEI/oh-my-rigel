@@ -163,16 +163,19 @@ export function createSkillMcpTool(options: SkillMcpToolOptions): ToolDefinition
       const parsedArgs = parseSkillMcpArguments(args.arguments)
 
       let output: string
-      const cdpOptions = args.cdp_url ? { cdpUrl: args.cdp_url } : undefined
+      const requestOptions = {
+        ...(args.cdp_url ? { cdpUrl: args.cdp_url } : {}),
+        signal: toolContext.abort,
+      }
 
       switch (operation.type) {
         case "tool": {
-          const result = await manager.callTool(info, context, operation.name, parsedArgs, cdpOptions)
+          const result = await manager.callTool(info, context, operation.name, parsedArgs, requestOptions)
           output = JSON.stringify(result, null, 2)
           break
         }
         case "resource": {
-          const result = await manager.readResource(info, context, operation.name, cdpOptions)
+          const result = await manager.readResource(info, context, operation.name, requestOptions)
           output = JSON.stringify(result, null, 2)
           break
         }
@@ -181,7 +184,7 @@ export function createSkillMcpTool(options: SkillMcpToolOptions): ToolDefinition
           for (const [key, value] of Object.entries(parsedArgs)) {
             stringArgs[key] = String(value)
           }
-          const result = await manager.getPrompt(info, context, operation.name, stringArgs, cdpOptions)
+          const result = await manager.getPrompt(info, context, operation.name, stringArgs, requestOptions)
           output = JSON.stringify(result, null, 2)
           break
         }

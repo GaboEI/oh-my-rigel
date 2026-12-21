@@ -20,7 +20,45 @@ import { createServer } from "node:http"
 import { spawn } from "node:child_process"
 
 const CALLBACK_TIMEOUT_MS = 5 * 60 * 1000
+export const DEFAULT_OAUTH_TIMEOUT_MS = 20000
 export const TOKEN_STORAGE_PREFIX = "rigel-v2/oauth-token/"
+
+function abortReason(signal) {
+  return signal?.reason !== undefined ? signal.reason : new Error("OAuth request aborted")
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortReason(signal)
+}
+
+function normalizeTimeoutMs(timeout) {
+  return typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_OAUTH_TIMEOUT_MS
+}
+
+function timeoutError(label) {
+  return new Error(`MCP request timed out: ${label ?? "notification"}`)
+}
+
+function providerSignal(options) {
+  if (!options) return undefined
+  if (typeof options.addEventListener === "function") return options
+  return options.signal
+}
+
+async function runWithAbort(signal, work) {
+  if (!signal) return await work()
+  throwIfAborted(signal)
+  let onAbort
+  try {
+    return await new Promise((resolve, reject) => {
+      onAbort = () => reject(abortReason(signal))
+      signal.addEventListener("abort", onAbort, { once: true })
+      work().then(resolve, reject)
+    })
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
+}
 // Parallel to V1 `mcp-oauth/storage-index.ts`: the token entry is keyed by a
 // hash of the server URL, so an index entry is the only way to recover the URL
 // (and the human label) for `status`/`logout` without guessing.
@@ -103,11 +141,12 @@ function createIssuerError(reason, message) {
   return error
 }
 
-function createCallbackWaiter(port, redirectPath, { timeoutMs = CALLBACK_TIMEOUT_MS, expectedIssuer, issParameterSupported = false } = {}) {
+function createCallbackWaiter(port, redirectPath, { timeoutMs = CALLBACK_TIMEOUT_MS, expectedIssuer, issParameterSupported = false, signal } = {}) {
   let settle
   const promise = new Promise((resolve, reject) => { settle = { resolve, reject } })
+  let abortListener
   const timeout = setTimeout(() => {
-    try { server.close() } catch { /* already closed */ }
+    close()
     settle.reject(new Error(`OAuth callback timed out after ${timeoutMs}ms on port ${port}`))
   }, timeoutMs)
   const server = createServer((request, response) => {
@@ -150,13 +189,22 @@ function createCallbackWaiter(port, redirectPath, { timeoutMs = CALLBACK_TIMEOUT
   })
   function close() {
     if (timeout) clearTimeout(timeout)
+    if (signal && abortListener) signal.removeEventListener("abort", abortListener)
     try { server.close() } catch { /* already closed */ }
   }
   server.on("error", (error) => {
     close()
     settle.reject(error)
   })
-  server.listen(port, "127.0.0.1", () => {})
+  if (signal) {
+    abortListener = () => {
+      close()
+      settle.reject(abortReason(signal))
+    }
+    if (signal.aborted) abortListener()
+    else signal.addEventListener("abort", abortListener, { once: true })
+  }
+  if (!signal?.aborted) server.listen(port, "127.0.0.1", () => {})
   return { promise, close }
 }
 
@@ -170,9 +218,24 @@ export function openSystemBrowser(url) {
   }
 }
 
-async function fetchJson(fetchImpl, url, init) {
-  const response = await fetchImpl(url, init)
-  const body = await response.text()
+async function fetchJson(fetchImpl, url, init, signal) {
+  throwIfAborted(signal)
+  let response
+  try {
+    response = await fetchImpl(url, signal ? { ...(init ?? {}), signal } : init)
+  } catch (error) {
+    if (signal?.aborted) throw abortReason(signal)
+    throw error
+  }
+  throwIfAborted(signal)
+  let body
+  try {
+    body = await response.text()
+  } catch (error) {
+    if (signal?.aborted) throw abortReason(signal)
+    throw error
+  }
+  throwIfAborted(signal)
   let json = null
   try { json = JSON.parse(body) } catch { json = null }
   return { status: response.status, ok: response.ok, json, body }
@@ -180,7 +243,8 @@ async function fetchJson(fetchImpl, url, init) {
 
 // Discovery: PRM first (RFC 9728), then the authorization-server metadata; the
 // V1 fallback order is preserved (issuer path first, then root well-known).
-export async function discoverOAuthServerMetadata(serverUrl, fetchImpl = fetch) {
+export async function discoverOAuthServerMetadata(serverUrl, fetchImpl = fetch, signal) {
+  throwIfAborted(signal)
   const resourceUrl = new URL(serverUrl)
   if (resourceUrl.protocol !== "https:" && resourceUrl.protocol !== "http:") {
     throw new Error("OAuth resource server URL must be http(s)")
@@ -188,23 +252,27 @@ export async function discoverOAuthServerMetadata(serverUrl, fetchImpl = fetch) 
   const resourceOrigin = resourceUrl.origin
   const resourcePath = resourceUrl.pathname.replace(/\/+$/, "")
   const prmUrl = `${resourceOrigin}/.well-known/oauth-protected-resource${resourcePath}`
-  const prm = await fetchJson(fetchImpl, prmUrl)
+  const prm = await fetchJson(fetchImpl, prmUrl, undefined, signal)
   if (prm.ok && Array.isArray(prm.json?.authorization_servers) && prm.json.authorization_servers.length > 0) {
     for (const issuer of prm.json.authorization_servers) {
       if (typeof issuer !== "string" || !issuer) continue
       try {
-        return await fetchAuthorizationServerMetadata(issuer, fetchImpl)
-      } catch { /* try the next advertised issuer */ }
+        return await fetchAuthorizationServerMetadata(issuer, fetchImpl, signal)
+      } catch {
+        throwIfAborted(signal)
+        /* try the next advertised issuer */
+      }
     }
   }
   if (prm.status !== 404 && !prm.ok && prm.status !== 200) {
     // A non-404 PRM failure means the resource exists but is misconfigured.
     throw new Error(`OAuth protected resource metadata fetch failed (${prm.status})`)
   }
-  return await fetchAuthorizationServerMetadata(serverUrl, fetchImpl)
+  return await fetchAuthorizationServerMetadata(serverUrl, fetchImpl, signal)
 }
 
-async function fetchAuthorizationServerMetadata(issuer, fetchImpl) {
+async function fetchAuthorizationServerMetadata(issuer, fetchImpl, signal) {
+  throwIfAborted(signal)
   const issuerUrl = new URL(issuer)
   const issuerPath = issuerUrl.pathname.replace(/\/+$/, "")
   const candidates = []
@@ -213,7 +281,7 @@ async function fetchAuthorizationServerMetadata(issuer, fetchImpl) {
   candidates.push(`${issuerUrl.origin}/.well-known/openid-configuration`)
   let lastStatus = 0
   for (const metadataUrl of candidates) {
-    const metadata = await fetchJson(fetchImpl, metadataUrl)
+    const metadata = await fetchJson(fetchImpl, metadataUrl, undefined, signal)
     if (metadata.ok && metadata.json) {
       const authorizationEndpoint = metadata.json.authorization_endpoint
       const tokenEndpoint = metadata.json.token_endpoint
@@ -245,7 +313,7 @@ async function fetchAuthorizationServerMetadata(issuer, fetchImpl) {
 }
 
 // RFC 7591 dynamic client registration.
-async function registerClient(registrationEndpoint, { redirectUri, scopes, fetchImpl }) {
+async function registerClient(registrationEndpoint, { redirectUri, scopes, fetchImpl, signal }) {
   if (typeof redirectUri !== "string" || !redirectUri) {
     throw new Error("OAuth dynamic client registration requires a redirect URI")
   }
@@ -260,7 +328,7 @@ async function registerClient(registrationEndpoint, { redirectUri, scopes, fetch
       token_endpoint_auth_method: "none",
       ...(Array.isArray(scopes) && scopes.length > 0 ? { scope: scopes.join(" ") } : {}),
     }),
-  })
+  }, signal)
   if (!registration.ok || typeof registration.json?.client_id !== "string") {
     throw new Error(`OAuth dynamic client registration failed (${registration.status})`)
   }
@@ -270,12 +338,13 @@ async function registerClient(registrationEndpoint, { redirectUri, scopes, fetch
   }
 }
 
-async function exchangeToken(tokenEndpoint, form, fetchImpl) {
+async function exchangeToken(tokenEndpoint, form, fetchImpl, signal) {
+  throwIfAborted(signal)
   const tokenResponse = await fetchJson(fetchImpl, tokenEndpoint, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(form).toString(),
-  })
+  }, signal)
   if (!tokenResponse.ok) {
     let detail = String(tokenResponse.body ?? "").slice(0, 200)
     if (tokenResponse.json?.error) detail = `${tokenResponse.json.error}${tokenResponse.json.error_description ? `: ${tokenResponse.json.error_description}` : ""}`
@@ -446,31 +515,40 @@ export function createNativeOAuthProvider({
   let cachedMetadata = null
   let currentScopes = [...scopes]
 
-  async function hydrateTokens() {
+  async function hydrateTokens(signal) {
+    throwIfAborted(signal)
     if (tokensHydrated) return tokens
-    tokensHydrated = true
     if (storage && typeof storage.get === "function") {
-      const stored = await storage.get(tokenStorageKey(serverUrl))
+      const stored = await runWithAbort(signal, () => storage.get(tokenStorageKey(serverUrl)))
+      throwIfAborted(signal)
+      tokensHydrated = true
       tokens = stored && typeof stored.accessToken === "string" ? stored : null
+      return tokens
     }
+    tokensHydrated = true
     return tokens
   }
 
-  async function persistTokens(next) {
+  async function persistTokens(next, signal) {
+    throwIfAborted(signal)
     tokens = next
     tokensHydrated = true
     if (storage && typeof storage.set === "function") {
-      await storage.set(tokenStorageKey(serverUrl), tokens)
+      await runWithAbort(signal, () => storage.set(tokenStorageKey(serverUrl), tokens))
     }
   }
 
-  async function ensureMetadata() {
+  async function ensureMetadata(signal) {
+    throwIfAborted(signal)
     if (cachedMetadata) return cachedMetadata
-    cachedMetadata = await discoverOAuthServerMetadata(serverUrl, fetchImpl)
+    const metadata = await discoverOAuthServerMetadata(serverUrl, fetchImpl, signal)
+    throwIfAborted(signal)
+    cachedMetadata = metadata
     return cachedMetadata
   }
 
-  async function ensureClientCredentials(metadata, redirectUri) {
+  async function ensureClientCredentials(metadata, redirectUri, signal) {
+    throwIfAborted(signal)
     if (clientCredentials) {
       if (!clientCredentials.dynamic || redirectUri === undefined || clientCredentials.redirectUri === redirectUri) {
         return clientCredentials
@@ -482,20 +560,28 @@ export function createNativeOAuthProvider({
     const effectiveRedirectUri = typeof redirectUri === "string" && redirectUri
       ? redirectUri
       : `http://localhost:${Number.isInteger(callbackPort) && callbackPort > 0 ? callbackPort : await findAvailablePort()}${callbackRedirectPath}`
+    throwIfAborted(signal)
     const registered = await registerClient(metadata.registrationEndpoint, {
       redirectUri: effectiveRedirectUri,
       scopes: currentScopes,
       fetchImpl,
+      signal,
     })
+    throwIfAborted(signal)
     clientCredentials = { ...registered, dynamic: true, redirectUri: effectiveRedirectUri }
     return clientCredentials
   }
 
-  async function login() {
-    const metadata = await ensureMetadata()
+  async function login(options = {}) {
+    const signal = providerSignal(options)
+    throwIfAborted(signal)
+    const metadata = await ensureMetadata(signal)
+    throwIfAborted(signal)
     const port = Number.isInteger(callbackPort) && callbackPort > 0 ? callbackPort : await findAvailablePort()
+    throwIfAborted(signal)
     const redirectUri = `http://localhost:${port}${callbackRedirectPath}`
-    const credentials = await ensureClientCredentials(metadata, redirectUri)
+    const credentials = await ensureClientCredentials(metadata, redirectUri, signal)
+    throwIfAborted(signal)
     const verifier = generateCodeVerifier()
     const challenge = generateCodeChallenge(verifier)
     const state = randomBytes(16).toString("hex")
@@ -513,10 +599,12 @@ export function createNativeOAuthProvider({
       timeoutMs: callbackTimeoutMs,
       expectedIssuer: metadata.issuer,
       issParameterSupported: metadata.authorizationResponseIssParameterSupported === true,
+      signal,
     })
     openBrowser?.(authorizationUrl)
     try {
       const result = await callback.promise
+      throwIfAborted(signal)
       if (result.state !== state) throw new Error("OAuth state parameter mismatch")
       const issuerCheck = validateAuthorizationResponseIssuer({
         iss: result.iss,
@@ -532,40 +620,54 @@ export function createNativeOAuthProvider({
         ...(credentials.clientSecret ? { client_secret: credentials.clientSecret } : {}),
         code_verifier: verifier,
         ...(resource ? { resource } : {}),
-      }, fetchImpl)
-      await persistTokens(tokenData)
+      }, fetchImpl, signal)
+      throwIfAborted(signal)
+      await persistTokens(tokenData, signal)
       return tokenData
     } finally {
       callback.close()
     }
   }
 
-  async function refresh(refreshToken) {
-    const metadata = await ensureMetadata()
-    const credentials = await ensureClientCredentials(metadata)
+  async function refresh(refreshToken, options = {}) {
+    const signal = providerSignal(options)
+    throwIfAborted(signal)
+    const metadata = await ensureMetadata(signal)
+    throwIfAborted(signal)
+    const credentials = await ensureClientCredentials(metadata, undefined, signal)
+    throwIfAborted(signal)
     const tokenData = await exchangeToken(metadata.tokenEndpoint, {
       grant_type: "refresh_token",
       refresh_token: refreshToken,
       client_id: credentials.clientId,
       ...(credentials.clientSecret ? { client_secret: credentials.clientSecret } : {}),
-    }, fetchImpl)
+    }, fetchImpl, signal)
+    throwIfAborted(signal)
     // RFC 6749 allows a refresh response to omit `refresh_token`. In that case
     // the existing grant remains authoritative; dropping it would force an
     // unnecessary interactive login on the next expiry or resource-server 401.
     const persisted = { ...tokenData, refreshToken: tokenData.refreshToken ?? refreshToken }
-    await persistTokens(persisted)
+    await persistTokens(persisted, signal)
     return persisted
   }
 
-  async function getValidToken() {
-    await hydrateTokens()
+  async function getValidToken(options = {}) {
+    const signal = providerSignal(options)
+    throwIfAborted(signal)
+    await hydrateTokens(signal)
+    throwIfAborted(signal)
     if (tokens && !isTokenExpired(tokens)) return tokens.accessToken
     if (tokens?.refreshToken) {
       try {
-        return (await refresh(tokens.refreshToken)).accessToken
-      } catch { /* fall through to a full login */ }
+        const refreshed = await refresh(tokens.refreshToken, { signal })
+        return refreshed.accessToken
+      } catch (error) {
+        if (signal?.aborted) throw abortReason(signal)
+        /* fall through to a full login */
+      }
     }
-    return (await login()).accessToken
+    throwIfAborted(signal)
+    return (await login({ signal })).accessToken
   }
 
   function stepUp(requiredScopes) {
@@ -607,7 +709,8 @@ function findAvailablePort() {
 // `createHttpMcpClient` (SSE + session id carry) and adds the manager-side
 // auth behavior: bearer injection, one 401 refresh-or-relogin retry, and one
 // 403 step-up retry.
-export function createOAuthHttpMcpClient({ url, oauth, headers = {}, fetchImpl = fetch, storage, openBrowser, callbackPort }) {
+export function createOAuthHttpMcpClient({ url, oauth, headers = {}, fetchImpl = fetch, storage, openBrowser, callbackPort, timeout }) {
+  const clientTimeoutMs = normalizeTimeoutMs(timeout)
   const provider = createNativeOAuthProvider({
     serverUrl: url,
     ...(typeof oauth?.clientId === "string" ? { clientId: oauth.clientId } : {}),
@@ -625,70 +728,147 @@ export function createOAuthHttpMcpClient({ url, oauth, headers = {}, fetchImpl =
     return { accept: "application/json, text/event-stream", "content-type": "application/json", ...headers, ...extra }
   }
 
-  async function post(payload, bearerToken) {
-    const extra = bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}
-    const requestHeaders = state.sessionID ? { ...baseHeadersWithBearer(extra), "mcp-session-id": state.sessionID } : baseHeadersWithBearer(extra)
-    const response = await fetchImpl(url, { method: "POST", headers: requestHeaders, body: JSON.stringify(payload) })
-    const issued = response.headers?.get?.("mcp-session-id")
-    if (issued) state.sessionID = issued
-    if (response.status === 202 || response.status === 204) return null
-    if (!response.ok) {
-      const error = new Error(`MCP HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`)
-      error.status = response.status
-      error.wwwAuthenticate = response.headers?.get?.("www-authenticate") ?? undefined
+  async function post(payload, bearerToken, options = {}) {
+    const externalSignal = options?.signal
+    if (externalSignal?.aborted) throw abortReason(externalSignal)
+    const timeoutMs = normalizeTimeoutMs(options?.timeout ?? clientTimeoutMs)
+    const controller = new AbortController()
+    let timer
+    let onAbort
+    let timeoutFailure
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timeoutFailure = timeoutError(payload.method ?? "notification")
+        reject(timeoutFailure)
+        controller.abort(timeoutFailure)
+      }, timeoutMs)
+    })
+    const abortPromise = new Promise((_, reject) => {
+      if (!externalSignal) return
+      onAbort = () => {
+        const reason = abortReason(externalSignal)
+        controller.abort(reason)
+        reject(reason)
+      }
+      externalSignal.addEventListener("abort", onAbort, { once: true })
+    })
+    const work = (async () => {
+      const extra = bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}
+      const requestHeaders = state.sessionID ? { ...baseHeadersWithBearer(extra), "mcp-session-id": state.sessionID } : baseHeadersWithBearer(extra)
+      const response = await fetchImpl(url, { method: "POST", headers: requestHeaders, body: JSON.stringify(payload), signal: controller.signal })
+      if (externalSignal?.aborted) throw abortReason(externalSignal)
+      const issued = response.headers?.get?.("mcp-session-id")
+      if (issued) state.sessionID = issued
+      if (response.status === 202 || response.status === 204) return null
+      if (!response.ok) {
+        const error = new Error(`MCP HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`)
+        error.status = response.status
+        error.wwwAuthenticate = response.headers?.get?.("www-authenticate") ?? undefined
+        throw error
+      }
+      const contentType = response.headers?.get?.("content-type") ?? ""
+      const body = await response.text()
+      if (externalSignal?.aborted) throw abortReason(externalSignal)
+      if (!body.trim()) return null
+      if (contentType.includes("text/event-stream")) {
+        const dataLines = body.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean)
+        const messages = dataLines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
+        return messages.find((message) => message.id === payload.id) ?? messages.at(-1) ?? null
+      }
+      try { return JSON.parse(body) } catch { return null }
+    })()
+    try {
+      return await Promise.race([work, timeoutPromise, abortPromise])
+    } catch (error) {
+      if (externalSignal?.aborted) throw abortReason(externalSignal)
+      if (timeoutFailure) throw timeoutFailure
       throw error
+    } finally {
+      clearTimeout(timer)
+      if (onAbort) externalSignal.removeEventListener("abort", onAbort)
     }
-    const contentType = response.headers?.get?.("content-type") ?? ""
-    const body = await response.text()
-    if (!body.trim()) return null
-    if (contentType.includes("text/event-stream")) {
-      const dataLines = body.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean)
-      const messages = dataLines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
-      return messages.find((message) => message.id === payload.id) ?? messages.at(-1) ?? null
-    }
-    try { return JSON.parse(body) } catch { return null }
   }
 
-  async function requestWithAuth(method, params) {
-    const attempt = async (bearerToken) => {
-      const id = Math.floor(Math.random() * 1e9)
-      const message = await post({ jsonrpc: "2.0", id, method, params }, bearerToken)
-      if (message?.error) throw new Error(message.error.message ?? JSON.stringify(message.error))
-      return message?.result ?? {}
-    }
-    const bearer = await provider.getValidToken()
+  async function requestWithAuth(method, params, options = {}) {
+    const signal = options?.signal
+    if (signal?.aborted) throw abortReason(signal)
+    const timeoutMs = normalizeTimeoutMs(options?.timeout ?? clientTimeoutMs)
+    const controller = new AbortController()
+    let timer
+    const onAbort = signal ? () => controller.abort(abortReason(signal)) : undefined
+    if (signal && onAbort) signal.addEventListener("abort", onAbort, { once: true })
+    timer = setTimeout(() => controller.abort(timeoutError(method)), timeoutMs)
+    const requestSignal = controller.signal
     try {
-      return await attempt(bearer)
-    } catch (error) {
-      const status = error.status ?? Number(/\bHTTP (\d{3})\b/.exec(error.message)?.[1] ?? 0)
-      if (status === 403) {
-        const stepUp = isStepUpRequired(403, { "www-authenticate": error.wwwAuthenticate })
-        if (stepUp) {
-          provider.stepUp(stepUp.requiredScopes)
-          return attempt(await provider.getValidToken())
-        }
+      throwIfAborted(signal)
+      throwIfAborted(requestSignal)
+      const tokenOptions = { signal: requestSignal }
+      const attempt = async (bearerToken) => {
+        throwIfAborted(signal)
+        throwIfAborted(requestSignal)
+        const id = Math.floor(Math.random() * 1e9)
+        const message = await post({ jsonrpc: "2.0", id, method, params }, bearerToken, { signal: requestSignal, timeout: timeoutMs })
+        throwIfAborted(signal)
+        throwIfAborted(requestSignal)
+        if (message?.error) throw new Error(message.error.message ?? JSON.stringify(message.error))
+        return message?.result ?? {}
       }
-      if (status !== 401 && status !== 403) throw error
-      // Force a fresh token (refresh first, full login as fallback) and retry once.
-      provider.invalidateAccessToken()
-      return attempt(await provider.getValidToken())
+      const bearer = await runWithAbort(requestSignal, () => provider.getValidToken(tokenOptions))
+      throwIfAborted(signal)
+      throwIfAborted(requestSignal)
+      try {
+        return await attempt(bearer)
+      } catch (error) {
+        throwIfAborted(signal)
+        throwIfAborted(requestSignal)
+        const status = error?.status ?? Number(/\bHTTP (\d{3})\b/.exec(error?.message ?? "")?.[1] ?? 0)
+        if (status === 403) {
+          const stepUp = isStepUpRequired(403, { "www-authenticate": error?.wwwAuthenticate })
+          if (stepUp) {
+            provider.stepUp(stepUp.requiredScopes)
+            const token = await runWithAbort(requestSignal, () => provider.getValidToken(tokenOptions))
+            throwIfAborted(signal)
+            throwIfAborted(requestSignal)
+            return await attempt(token)
+          }
+        }
+        if (status !== 401 && status !== 403) throw error
+        throwIfAborted(signal)
+        throwIfAborted(requestSignal)
+        // Force a fresh token (refresh first, full login as fallback) and retry once.
+        provider.invalidateAccessToken()
+        const token = await runWithAbort(requestSignal, () => provider.getValidToken(tokenOptions))
+        throwIfAborted(signal)
+        throwIfAborted(requestSignal)
+        return await attempt(token)
+      }
+    } catch (error) {
+      if (signal?.aborted) throw abortReason(signal)
+      if (requestSignal.aborted) throw requestSignal.reason
+      throw error
+    } finally {
+      clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort)
     }
   }
 
   return {
     transport: "http",
     oauthProvider: provider,
-    async initialize() {
-      const result = await requestWithAuth("initialize", { protocolVersion: state.protocolVersion, capabilities: {}, clientInfo: { name: "oh-my-rigel", version: "1.0.0" } })
+    async initialize(options = {}) {
+      const result = await requestWithAuth("initialize", { protocolVersion: state.protocolVersion, capabilities: {}, clientInfo: { name: "oh-my-rigel", version: "1.0.0" } }, options)
+      throwIfAborted(options?.signal)
       if (typeof result?.protocolVersion === "string") state.protocolVersion = result.protocolVersion
-      await post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }, await provider.getValidToken())
+      const token = await runWithAbort(options?.signal, () => provider.getValidToken({ signal: options?.signal }))
+      throwIfAborted(options?.signal)
+      await post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }, token, { signal: options?.signal, timeout: options?.timeout ?? clientTimeoutMs })
     },
-    listTools: async () => (await requestWithAuth("tools/list", {})).tools ?? [],
-    callTool: async ({ name, arguments: toolArgs }) => await requestWithAuth("tools/call", { name, arguments: toolArgs ?? {} }),
-    listResources: async () => (await requestWithAuth("resources/list", {})).resources ?? [],
-    readResource: async ({ uri }) => await requestWithAuth("resources/read", { uri }),
-    listPrompts: async () => (await requestWithAuth("prompts/list", {})).prompts ?? [],
-    getPrompt: async ({ name, arguments: promptArgs }) => await requestWithAuth("prompts/get", { name, arguments: promptArgs ?? {} }),
+    listTools: async (options) => (await requestWithAuth("tools/list", {}, options)).tools ?? [],
+    callTool: async ({ name, arguments: toolArgs }, options) => await requestWithAuth("tools/call", { name, arguments: toolArgs ?? {} }, options),
+    listResources: async (options) => (await requestWithAuth("resources/list", {}, options)).resources ?? [],
+    readResource: async ({ uri }, options) => await requestWithAuth("resources/read", { uri }, options),
+    listPrompts: async (options) => (await requestWithAuth("prompts/list", {}, options)).prompts ?? [],
+    getPrompt: async ({ name, arguments: promptArgs }, options) => await requestWithAuth("prompts/get", { name, arguments: promptArgs ?? {} }, options),
     async close() {
       if (!state.sessionID) return
       try {

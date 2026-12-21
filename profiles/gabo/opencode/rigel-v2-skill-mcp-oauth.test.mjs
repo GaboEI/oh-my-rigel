@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { getEventListeners } from "node:events"
 import {
   buildAuthorizationUrl,
   createNativeOAuthProvider,
@@ -18,6 +19,30 @@ function memoryStorage(initial = {}) {
     async get(key) { return map.has(key) ? map.get(key) : undefined },
     async set(key, value) { map.set(key, value) },
   }
+}
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function hangUntilAborted(init) {
+  return new Promise((_, reject) => {
+    if (init?.signal?.aborted) {
+      reject(init.signal.reason ?? new Error("aborted"))
+      return
+    }
+    init?.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true })
+  })
+}
+
+function validTokenStorage(serverUrl, token = { accessToken: "access-1", expiresAt: Math.floor(Date.now() / 1000) + 3600 }) {
+  return memoryStorage({ [tokenStorageKey(serverUrl)]: token })
 }
 
 function jsonResponse(body, status = 200, headers = {}) {
@@ -1015,5 +1040,253 @@ describe("OAuth MCP HTTP client", () => {
     // then
     expect(result.map((tool) => tool.name)).toEqual(["stepped"])
     expect(client.oauthProvider.scopes).toContain("mcp:write")
+  })
+
+  test("a pre-aborted signal rejects with its reason before any OAuth or MCP network call", async () => {
+    const calls = []
+    const controller = new AbortController()
+    const reason = new Error("oauth pre-abort")
+    controller.abort(reason)
+    const client = createOAuthHttpMcpClient({
+      url: "https://mcp.example.com",
+      oauth: { clientId: "static-client" },
+      fetchImpl: async (...args) => { calls.push(args); return jsonResponse({}) },
+      openBrowser: () => { throw new Error("browser must not open") },
+    })
+
+    await expect(client.callTool({ name: "x" }, { signal: controller.signal })).rejects.toBe(reason)
+    expect(calls).toHaveLength(0)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  })
+
+  test("aborting an in-flight call rejects with the reason, aborts the fetch signal, and leaves no listener", async () => {
+    const serverUrl = "https://mcp.example.com"
+    const started = createDeferred()
+    const requests = []
+    const controller = new AbortController()
+    const reason = new Error("oauth fetch abort")
+    const client = createOAuthHttpMcpClient({
+      url: serverUrl,
+      oauth: { clientId: "static-client" },
+      storage: validTokenStorage(serverUrl),
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        const payload = JSON.parse(init?.body ?? "{}")
+        requests.push({ url, method: payload.method, fetchSignal: init?.signal })
+        if (url !== serverUrl || payload.method !== "tools/call") return jsonResponse({})
+        started.resolve()
+        return await hangUntilAborted(init)
+      },
+    })
+
+    const call = client.callTool({ name: "slow" }, { signal: controller.signal })
+    await started.promise
+    const fetchSignal = requests[0]?.fetchSignal
+    controller.abort(reason)
+
+    await expect(call).rejects.toBe(reason)
+    expect(fetchSignal?.aborted).toBe(true)
+    expect(fetchSignal?.reason).toBe(reason)
+    expect(requests.filter((request) => request.url === serverUrl)).toHaveLength(1)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  })
+
+  test("a concurrent request on the same OAuth client stays intact when another is aborted", async () => {
+    const serverUrl = "https://mcp.example.com"
+    const started = createDeferred()
+    const requests = []
+    const client = createOAuthHttpMcpClient({
+      url: serverUrl,
+      oauth: { clientId: "static-client" },
+      storage: validTokenStorage(serverUrl),
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        const payload = JSON.parse(init?.body ?? "{}")
+        requests.push({ url, method: payload.method, name: payload.params?.name, fetchSignal: init?.signal, authorization: init?.headers?.authorization })
+        if (payload.method === "tools/call" && payload.params?.name === "slow") {
+          started.resolve()
+          return await hangUntilAborted(init)
+        }
+        if (payload.method === "tools/call") {
+          return jsonResponse({ jsonrpc: "2.0", id: payload.id, result: { content: [{ type: "text", text: "fast" }] } })
+        }
+        return jsonResponse({})
+      },
+    })
+    const slowController = new AbortController()
+    const fastController = new AbortController()
+    const reason = new Error("oauth concurrent cancel")
+
+    const slowCall = client.callTool({ name: "slow" }, { signal: slowController.signal })
+    await started.promise
+    const fastResult = await client.callTool({ name: "fast" }, { signal: fastController.signal })
+    slowController.abort(reason)
+
+    await expect(slowCall).rejects.toBe(reason)
+    expect(fastResult.content[0].text).toBe("fast")
+    expect(requests.find((request) => request.name === "slow")?.fetchSignal?.aborted).toBe(true)
+    expect(requests.find((request) => request.name === "fast")?.fetchSignal?.aborted).toBe(false)
+    expect(requests.filter((request) => request.authorization === "Bearer access-1")).toHaveLength(2)
+    expect(getEventListeners(slowController.signal, "abort")).toHaveLength(0)
+    expect(getEventListeners(fastController.signal, "abort")).toHaveLength(0)
+    const after = await client.callTool({ name: "fast" }, { signal: new AbortController().signal })
+    expect(after.content[0].text).toBe("fast")
+  })
+
+  test("aborting a 401 refresh stops waiting immediately, propagates the reason, and does not retry", async () => {
+    const serverUrl = "https://mcp.example.com"
+    const refreshStarted = createDeferred()
+    const requests = []
+    let browserOpened = false
+    const controller = new AbortController()
+    const reason = new Error("oauth refresh abort")
+    const client = createOAuthHttpMcpClient({
+      url: serverUrl,
+      oauth: { clientId: "static-client", scopes: ["mcp:read"] },
+      storage: validTokenStorage(serverUrl, {
+        accessToken: "stale-access",
+        refreshToken: "refresh-1",
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      }),
+      openBrowser: () => { browserOpened = true },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        if (url === METADATA.token_endpoint) {
+          requests.push({ url, fetchSignal: init?.signal })
+          refreshStarted.resolve()
+          return await hangUntilAborted(init)
+        }
+        if (url.endsWith("/.well-known/oauth-protected-resource")) {
+          return jsonResponse({ authorization_servers: ["https://auth.example.com"] })
+        }
+        if (url.endsWith("/.well-known/oauth-authorization-server")) return jsonResponse(METADATA)
+        const payload = JSON.parse(init?.body ?? "{}")
+        requests.push({ url, method: payload.method, fetchSignal: init?.signal })
+        if (url === serverUrl && payload.method === "tools/call") {
+          return new Response("expired", { status: 401, headers: { "www-authenticate": 'Bearer error="invalid_token", scope="mcp:read"' } })
+        }
+        return jsonResponse({ jsonrpc: "2.0", id: payload.id, result: {} })
+      },
+    })
+
+    const call = client.callTool({ name: "needs-auth" }, { signal: controller.signal })
+    await refreshStarted.promise
+    controller.abort(reason)
+
+    await expect(call).rejects.toBe(reason)
+    expect(requests.filter((request) => request.method === "tools/call")).toHaveLength(1)
+    expect(requests.find((request) => request.url === METADATA.token_endpoint)?.fetchSignal?.aborted).toBe(true)
+    expect(browserOpened).toBe(false)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  })
+
+  test("aborting during a 403 step-up callback closes the callback waiter and does not retry", async () => {
+    const serverUrl = "https://mcp.example.com"
+    const browserOpened = createDeferred()
+    let toolCalls = 0
+    let authorizationUrl
+    const controller = new AbortController()
+    const reason = new Error("oauth step-up abort")
+    const client = createOAuthHttpMcpClient({
+      url: serverUrl,
+      oauth: { clientId: "static-client", scopes: ["mcp:read"] },
+      storage: validTokenStorage(serverUrl),
+      openBrowser: (url) => {
+        authorizationUrl = url
+        browserOpened.resolve(url)
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        if (url.endsWith("/.well-known/oauth-protected-resource")) {
+          return jsonResponse({ authorization_servers: ["https://auth.example.com"] })
+        }
+        if (url.endsWith("/.well-known/oauth-authorization-server")) return jsonResponse(METADATA)
+        const payload = JSON.parse(init?.body ?? "{}")
+        if (url === serverUrl && payload.method === "tools/call") {
+          toolCalls += 1
+          return new Response("forbidden", {
+            status: 403,
+            headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="mcp:write"' },
+          })
+        }
+        return jsonResponse({ jsonrpc: "2.0", id: payload.id, result: {} })
+      },
+    })
+
+    const call = client.callTool({ name: "needs-scope" }, { signal: controller.signal })
+    await browserOpened.promise
+    const redirectUri = new URL(authorizationUrl).searchParams.get("redirect_uri")
+    controller.abort(reason)
+
+    await expect(call).rejects.toBe(reason)
+    expect(toolCalls).toBe(1)
+    expect(redirectUri).toBeTruthy()
+    let callbackClosed = false
+    try {
+      await fetch(redirectUri)
+    } catch {
+      callbackClosed = true
+    }
+    expect(callbackClosed).toBe(true)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  })
+
+  test("options.timeout caps an OAuth call and cleans up timers and listeners", async () => {
+    const serverUrl = "https://mcp.example.com"
+    const started = createDeferred()
+    let fetchSignal
+    const controller = new AbortController()
+    const client = createOAuthHttpMcpClient({
+      url: serverUrl,
+      oauth: { clientId: "static-client" },
+      storage: validTokenStorage(serverUrl),
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        const payload = JSON.parse(init?.body ?? "{}")
+        if (url === serverUrl && payload.method === "tools/call") {
+          fetchSignal = init?.signal
+          started.resolve()
+          return await hangUntilAborted(init)
+        }
+        return jsonResponse({ jsonrpc: "2.0", id: payload.id, result: {} })
+      },
+    })
+
+    const call = client.callTool({ name: "slow" }, { signal: controller.signal, timeout: 25 })
+    await started.promise
+
+    await expect(call).rejects.toThrow("timed out")
+    expect(fetchSignal?.aborted).toBe(true)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  })
+
+  test("a completed OAuth call leaves no abort listener and a later abort is a no-op", async () => {
+    const serverUrl = "https://mcp.example.com"
+    const requests = []
+    const controller = new AbortController()
+    const reason = new Error("late oauth abort")
+    const client = createOAuthHttpMcpClient({
+      url: serverUrl,
+      oauth: { clientId: "static-client" },
+      storage: validTokenStorage(serverUrl),
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        const payload = JSON.parse(init?.body ?? "{}")
+        requests.push({ url, method: payload.method, requestMethod: init?.method })
+        if (url === serverUrl && payload.method === "tools/call") {
+          return jsonResponse({ jsonrpc: "2.0", id: payload.id, result: { content: [{ type: "text", text: "ok" }] } })
+        }
+        return jsonResponse({})
+      },
+    })
+
+    const result = await client.callTool({ name: "fast" }, { signal: controller.signal })
+    expect(result.content[0].text).toBe("ok")
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+    const before = requests.length
+    controller.abort(reason)
+    expect(requests).toHaveLength(before)
+    expect(requests.some((request) => request.requestMethod === "DELETE")).toBe(false)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
   })
 })
