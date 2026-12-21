@@ -62,6 +62,8 @@ export function hasGA1MContext(modelID) {
   const model = String(modelID ?? "").toLowerCase()
   return /^claude-(opus|sonnet)-4(?:-|\.)(?:6|7|8)(?:-high)?$/.test(model)
     || /^claude-(?:fable|mythos|sonnet)-5$/.test(model)
+    || /^(?:anthropic\/|(?:(?:us|eu|global|jp|au)\.)?anthropic\.)?claude-opus-5(?:-fast|(?:-|\.)5)?(?:-\d{8})?(?:@default)?$/.test(model)
+    || /^(?:anthropic\/|(?:(?:us|eu|global|jp|au)\.)?anthropic\.)?claude-(?:fable|mythos)-5(?:-|\.)2(?:-\d{8})?(?:@default)?$/.test(model)
 }
 
 function isPositiveLimit(value) {

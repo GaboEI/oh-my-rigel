@@ -13,6 +13,7 @@ import {
   inferMimeTypeFromFilePath,
   needsConversion,
 } from "./look-at.tools.mjs"
+import { AGENT_MODEL_CHAINS, resolveFallbackModel } from "../rigel-v2-native-model-chains.mjs"
 
 // A fake V2 session domain that records the child session and returns a canned
 // assistant message. This is the real boundary look_at drives.
@@ -117,6 +118,31 @@ test("look_at passes the resolved child model into the session create call", asy
     const tool = toolFor(client, { resolveModel: async () => ({ providerID: "zai-coding-plan", id: "glm-4.6v" }) })
     await tool.execute({ file_path: imagePath, goal: "g" }, { sessionID: "ses_parent" })
     expect(client.calls.create[0]).toMatchObject({ agent: "multimodal-looker", model: { providerID: "zai-coding-plan", id: "glm-4.6v" } })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("look_at delegates to multimodal-looker with image content when the new gpt-6-luna rung resolves", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "look-at-"))
+  try {
+    const imagePath = join(dir, "shot.png")
+    writeFileSync(imagePath, "not-a-real-png")
+    const client = fakeClient({ assistantText: "A red square." })
+    const resolveModel = async () => resolveFallbackModel({
+      chain: AGENT_MODEL_CHAINS["multimodal-looker"],
+      availableModels: [{ providerID: "openai", id: "gpt-6-luna", enabled: true }],
+      currentModel: "missing",
+    })
+    const tool = toolFor(client, { resolveModel })
+    const output = await tool.execute({ file_path: imagePath, goal: "what is shown" }, { sessionID: "ses_parent" })
+    expect(output).toBe("A red square.")
+    expect(client.calls.create[0]).toMatchObject({
+      agent: "multimodal-looker",
+      parentID: "ses_parent",
+      model: { providerID: "openai", id: "gpt-6-luna" },
+    })
+    expect(client.calls.prompt[0].files[0]).toMatchObject({ type: "file", mime: "image/png" })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

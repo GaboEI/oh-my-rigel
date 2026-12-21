@@ -45,6 +45,21 @@ test("category manifest primary lane agrees with the canonical chain head", () =
   }
 })
 
+test("multimodal-looker resolves gpt-6-luna when it is the only available rung", () => {
+  const chain = AGENT_MODEL_CHAINS["multimodal-looker"]
+  const available = [{ providerID: "openai", id: "gpt-6-luna", enabled: true }]
+  expect(resolveFallbackModel({ chain, availableModels: available, currentModel: "missing" }))
+    .toEqual({ providerID: "openai", id: "gpt-6-luna" })
+  expect(chain.map(({ model }) => model)).not.toContain("gpt-5-nano")
+})
+
+test("multimodal-looker returns undefined without gpt-6-luna and never falls to gpt-5-nano", () => {
+  const chain = AGENT_MODEL_CHAINS["multimodal-looker"]
+  const available = [{ providerID: "openai", id: "unrelated-model", enabled: true }]
+  expect(resolveFallbackModel({ chain, availableModels: available, currentModel: "missing" })).toBeUndefined()
+  expect(chain.map(({ model }) => model)).not.toContain("gpt-5-nano")
+})
+
 test("resolveFallbackModel falls to the next rung when the primary is absent", () => {
   const chain = AGENT_MODEL_CHAINS.explore
   const available = [{ providerID: "openai", id: "gpt-6-luna-fast", enabled: true }]

@@ -53,6 +53,13 @@ describe("preemptive compaction", () => {
       expect(resolveNativeContextLimit({ providerID: "anthropic", modelID: "claude-opus-4-8", modelContextLimit: undefined })).toBe(ANTHROPIC_GA_1M_LIMIT)
     })
 
+    test("#then Fable 5.2 and Opus 5 with provider prefixes resolve to the GA 1M window", () => {
+      expect(resolveNativeContextLimit({ providerID: "anthropic", modelID: "claude-fable-5-2", modelContextLimit: undefined })).toBe(ANTHROPIC_GA_1M_LIMIT)
+      expect(resolveNativeContextLimit({ providerID: "aws-bedrock-anthropic", modelID: "us.anthropic.claude-fable-5-2-20251119@default", modelContextLimit: undefined })).toBe(ANTHROPIC_GA_1M_LIMIT)
+      expect(resolveNativeContextLimit({ providerID: "aws-bedrock-anthropic", modelID: "us.anthropic.claude-opus-5-5", modelContextLimit: undefined })).toBe(ANTHROPIC_GA_1M_LIMIT)
+      expect(resolveNativeContextLimit({ providerID: "anthropic", modelID: "anthropic/claude-opus-5-fast", modelContextLimit: undefined })).toBe(ANTHROPIC_GA_1M_LIMIT)
+    })
+
     test("#then the catalog limit wins for every Anthropic model, including one the id regex does not know", () => {
       // The reported defect: `claude-sonnet-5-5` has a 1M window but the GA-1M
       // id regex does not match it, so the old precedence pinned it to the 200k

@@ -73,14 +73,16 @@ export const AGENT_MODEL_CHAINS = {
     { providers: ["openai", "chatgpt-subscription", "opencode"], model: "gpt-5.6-sol", variant: "low" },
     { providers: ["opencode-go"], model: "kimi-k3" },
     { providers: ["zai-coding-plan"], model: "glm-4.6v" },
-    { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-5-nano" },
+    { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-6-luna" },
   ],
   prometheus: [
+    { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-fable-5-2", variant: "xhigh" },
     { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-fable-5-1", variant: "xhigh" },
     { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-opus-5-5", variant: "max" },
     { providers: ["opencode-go", "kimi-for-coding", "moonshotai", "opencode"], model: "kimi-k3", variant: "max" },
   ],
   metis: [
+    { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-fable-5-2", variant: "max" },
     { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-fable-5-1", variant: "max" },
     { providers: ["anthropic", "github-copilot", "opencode"], model: "claude-opus-5-5", variant: "max" },
     { providers: ["opencode-go", "kimi-for-coding", "moonshotai", "opencode"], model: "kimi-k3", variant: "max" },
@@ -114,6 +116,7 @@ export const AGENT_MODEL_CHAINS = {
 
 export const CATEGORY_MODEL_CHAINS = {
   "visual-engineering": [
+    { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-fable-5-2", variant: "max" },
     { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-fable-5-1", variant: "max" },
     { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-opus-5-5", variant: "max" },
     { providers: ["kimi-for-coding", "moonshotai", "opencode-go", "opencode"], model: "kimi-k3", variant: "max" },
@@ -136,6 +139,7 @@ export const CATEGORY_MODEL_CHAINS = {
     { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-6-astra", variant: "high" },
   ],
   artistry: [
+    { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-fable-5-2", variant: "max" },
     { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-fable-5-1", variant: "max" },
     { providers: ["anthropic", "anthropic-api", "github-copilot", "opencode"], model: "claude-opus-5-5", variant: "max" },
     { providers: ["kimi-for-coding", "moonshotai", "opencode-go", "opencode"], model: "kimi-k3", variant: "max" },

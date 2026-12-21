@@ -46,6 +46,8 @@ export const ASSISTANT_PREFILL_UNSUPPORTED_PROVIDERS = new Set([
 export const ASSISTANT_PREFILL_UNSUPPORTED_MODEL_PREFIXES = [
   "claude-opus-4",
   "claude-sonnet-4-6",
+  // Fable and Mythos ship as one release pair and both reject assistant prefill.
+  "claude-fable",
   "claude-mythos",
 ]
 

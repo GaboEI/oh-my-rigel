@@ -277,6 +277,44 @@ describe("#given the assistant-prefill tail repair", () => {
     })
   })
 
+  describe("#when a Fable model ends on an assistant tail", () => {
+    test("#then claude-fable-5-2 and claude-fable-5-1 both repair the prefill tail", () => {
+      for (const modelID of ["claude-fable-5-2", "claude-fable-5-1"]) {
+        // given
+        const messages = [
+          { role: "user", content: [{ type: "text", text: "go" }] },
+          { role: "assistant", content: [{ type: "text", text: "partial" }] },
+        ]
+        // when / then
+        expect(shouldRepairAssistantPrefillForModel({ providerID: "anthropic", modelID })).toBe(true)
+        expect(repairAssistantPrefillTail(messages, { model: { providerID: "anthropic", modelID } })).toBe(true)
+        expect(messages).toHaveLength(3)
+        expect(messages[2].role).toBe("user")
+        expect(messages[2].metadata).toEqual({ prefill_recovery: true })
+      }
+    })
+
+    test("#then a non-Fable model does not repair while Mythos still does", () => {
+      // given
+      const nonFableMessages = [
+        { role: "user", content: [{ type: "text", text: "go" }] },
+        { role: "assistant", content: [{ type: "text", text: "partial" }] },
+      ]
+      const mythosMessages = [
+        { role: "user", content: [{ type: "text", text: "go" }] },
+        { role: "assistant", content: [{ type: "text", text: "partial" }] },
+      ]
+      // when / then
+      expect(shouldRepairAssistantPrefillForModel({ providerID: "anthropic", modelID: "claude-opus-5-5" })).toBe(false)
+      expect(shouldRepairAssistantPrefillForModel({ providerID: "anthropic", modelID: "claude-haiku-4-5" })).toBe(false)
+      expect(repairAssistantPrefillTail(nonFableMessages, { model: { providerID: "anthropic", modelID: "claude-opus-5-5" } })).toBe(false)
+      expect(nonFableMessages).toHaveLength(2)
+      expect(shouldRepairAssistantPrefillForModel({ providerID: "anthropic", modelID: "claude-mythos-5" })).toBe(true)
+      expect(repairAssistantPrefillTail(mythosMessages, { model: { providerID: "anthropic", modelID: "claude-mythos-5" } })).toBe(true)
+      expect(mythosMessages).toHaveLength(3)
+    })
+  })
+
   describe("#when the model gate is evaluated", () => {
     test("#then only Anthropic-prefill-rejecting prefixes trip it", () => {
       // given / when / then

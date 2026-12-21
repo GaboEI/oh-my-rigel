@@ -3,11 +3,11 @@
 export default {
   "categories": {
     "visual-engineering": {
-      "model": "anthropic/claude-fable-5-1",
+      "model": "anthropic/claude-fable-5-2",
       "variant": "max"
     },
     "artistry": {
-      "model": "anthropic/claude-fable-5-1",
+      "model": "anthropic/claude-fable-5-2",
       "variant": "max"
     },
     "ultrabrain": {

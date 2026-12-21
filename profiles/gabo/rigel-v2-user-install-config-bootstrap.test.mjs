@@ -416,8 +416,8 @@ describe("clean install with no external Context7", () => {
         // Explicit product pins: the chain head, provider-prefixed, plus its variant.
         expect(seededProfile.agents["Hephaestus - Deep Agent"]).toMatchObject({ model: "openai/gpt-6-sol", variant: "medium" })
         const prometheus = seededProfile.agents["Prometheus - Plan Builder"]
-        expect(prometheus).toMatchObject({ model: "anthropic/claude-fable-5-1", variant: "xhigh" })
-        expect(prometheus.fallback_models).toHaveLength(2)
+        expect(prometheus).toMatchObject({ model: "anthropic/claude-fable-5-2", variant: "xhigh" })
+        expect(prometheus.fallback_models).toHaveLength(3)
       })
 
       test("#then Prometheus is seeded and the model-less judge is not", () => {

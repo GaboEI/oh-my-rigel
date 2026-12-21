@@ -80,11 +80,16 @@ export const AGENT_MODEL_REQUIREMENTS: Record<string, ModelRequirement> = {
       { providers: ["openai", "chatgpt-subscription", "opencode"], model: "gpt-5.6-sol", variant: "low" },
       { providers: ["opencode-go"], model: "kimi-k3" },
       { providers: ["zai-coding-plan"], model: "glm-4.6v" },
-      { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-5-nano" }
+      { providers: ["openai", "chatgpt-subscription", "github-copilot", "opencode"], model: "gpt-6-luna" }
     ],
   },
   prometheus: {
     fallbackChain: [
+      {
+        providers: ["anthropic", "github-copilot", "opencode"],
+        model: "claude-fable-5-2",
+        variant: "xhigh",
+      },
       {
         providers: ["anthropic", "github-copilot", "opencode"],
         model: "claude-fable-5-1",
@@ -104,6 +109,11 @@ export const AGENT_MODEL_REQUIREMENTS: Record<string, ModelRequirement> = {
   },
   metis: {
     fallbackChain: [
+      {
+        providers: ["anthropic", "github-copilot", "opencode"],
+        model: "claude-fable-5-2",
+        variant: "max",
+      },
       {
         providers: ["anthropic", "github-copilot", "opencode"],
         model: "claude-fable-5-1",
