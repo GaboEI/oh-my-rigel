@@ -5,7 +5,7 @@ description: "Thorough, file-cited technical debt audit across 9 dimensions usin
 
 # Tech Debt Audit Protocol
 
-Model-agnostic technical debt audit for oh-my-openagent (OMO). Uses OMO's built-in tools (`grep`, `glob`, `bash` with `sg`, `read`, `lsp_diagnostics`, `task`). Produces a grounded, citable `TECH_DEBT_AUDIT.md` artifact.
+Model-agnostic technical debt audit for the Rigel repository (upstream OMO tooling). Uses OMO's built-in tools (`grep`, `glob`, `bash` with `sg`, `read`, `lsp_diagnostics`, `task`). Produces a grounded, citable `TECH_DEBT_AUDIT.md` artifact. Write `TECH_DEBT_AUDIT.md` as an input to the plan in `.omo/plans/`, not as a deliverable by itself.
 
 ## Output
 

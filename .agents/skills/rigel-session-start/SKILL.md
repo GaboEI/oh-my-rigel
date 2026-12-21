@@ -20,11 +20,15 @@ Both are operator-local and gitignored by design, so their absence is normal and
 
 Also obey the root `AGENTS.md` and every more-specific `AGENTS.md` governing files in scope. If the task will launch, test, configure, refresh, or inspect an OpenCode runtime, read `profiles/gabo/README.md` before acting.
 
+When the task will validate or change configuration on a real installation (for example `ssh kris`) or run `rigel-update`, apply `.omo/rules/real-config-before-update.md`: ask the maintainer for explicit permission BEFORE validating on that machine and before the update, naming file, key and value; with approval, edit `omo.jsonc`/`opencode.json` there BEFORE `rigel-update` (it preserves the pre-update state byte for byte). Its canonical note is `mantenimiento/Regla_Configuracion_Real_Antes_De_Actualizar`. Without approval, do not enter or modify those files.
+
 Do not delegate this reading. Do not rely on a summary from another agent or an earlier session.
 
-## Mandatory V1 -> V2 migration reading (binding)
+## Historical V1 -> V2 migration reading (only when a migration surface is explicitly in scope)
 
 Any work that designs, implements, or audits a V1 -> V2 migration surface MUST read the official OpenCode V2 guides before designing, implementing, or auditing, in this order:
+
+No OpenCode V1 installation exists on these machines. If the task does not explicitly concern a V1 -> V2 migration surface, skip this subsection; keep the links below as historical reference.
 
 1. https://opencode.ai/v2/docs/migrate-v1/
 2. https://opencode.ai/v2/docs/build/plugins/migrate-v1
@@ -41,7 +45,7 @@ Rules that bind every migration decision:
 - Every decision must map: V1 behavior -> official V2 API -> strategy -> observable test.
 - Do not blind-replace a proven surface, and do not keep duplicated logic when an official V2 surface provides complete equivalence; verify equivalence before either choice.
 
-This subsection adds a reading requirement only. It does not delete, weaken, or reorder the files above, and it does not relax the V2 boundary below.
+This subsection adds a conditional reading requirement only. It does not delete, weaken, or reorder the files above, and it does not relax the V2 boundary below.
 
 ## Binding boundary
 
@@ -56,7 +60,7 @@ Treat `.omo/rules/protect-opencode-v1.md` as an absolute safety constraint. Its 
 - Cleanup is scoped to the sandbox the run created, and never sweeps every process that shares a binary name.
 - If isolation or compatibility is ambiguous, stop before execution and explain the exact uncertainty to Gabo.
 
-This skill provides no authorization to repair, restart, or inspect the real installation through a mutating interface. A separate, explicit, task-specific instruction from Gabo is required for any operation against it.
+This skill provides no authorization to repair, restart, or inspect the real installation through a mutating interface. A separate, explicit, task-specific instruction from Gabo is required for any operation against it. The sole narrow exception is the permission-gated `omo.jsonc`/`opencode.json` edit defined by `.omo/rules/real-config-before-update.md`; it never extends to restarts, reloads, goal state, or any other real-installation path.
 
 ## Live validation: validate hard, leave nothing behind
 
@@ -94,6 +98,20 @@ exists to be used and validated thoroughly, not to accumulate:
 - Deleting gigabytes a run produced is part of finishing the job, not optional housekeeping.
 
 A validation that leaves the environment heavier than it found it is an incomplete validation.
+
+## Delivery procedure for Oh My Rigel changes
+
+This is the procedure actually followed for changes in this repository. It is the default path; skip a step only when the maintainer says so.
+
+1. Plan in `.omo/plans/`.
+2. Submit the plan to Momus. `[OKAY]` is the gate; on any other verdict, revise and resubmit until Momus returns `[OKAY]`.
+3. Implement through parallel delegated workers with disjoint file sets, so no two workers touch the same file.
+4. The lead agent validates the result internally with `juez-tester`.
+5. Submit to Oracle. Rounds of `REJECT` are answered with fixes until Oracle returns `APPROVE`.
+6. Commit and push directly to `v2-mirror` with `[skip ci]` in the message. No PR, and no CI unless the maintainer explicitly orders it (see `.omo/rules/ci-on-maintainer-request.md`).
+7. Record the documentation in the vault with an evidence file, plus exactly one line in `PORT_UPSTREAM_5.1.11_5.1.49_A_V2.md.md`.
+8. Ask whether the real installation (`ssh kris`) should be updated. If authorized, wait for the update confirmation, run the checks there, and leave no temporary files, backups, or evidence artifacts behind.
+9. For changes that touch `omo.jsonc` or `opencode.json` on a real installation, apply `.omo/rules/real-config-before-update.md`: ask permission before validating and before `rigel-update`, naming file, key, and value.
 
 ## Continue the task
 

@@ -10,9 +10,7 @@ helper script and a deep reference. Every script ships a `--self-test` that
 asserts its scenario against the live machine, so the scripts are both the QA
 tools and their own regression checks.
 
-Verified against opencode v1.17.7 (bun 1.3.12, macOS). Confirm the installed
-version with `opencode --version`; the surface is stable but always sanity
-check a flag with `opencode <cmd> --help`.
+Verified against OpenCode V2. Confirm the installed version with `opencode --version`; always sanity-check a flag with `opencode <cmd> --help`.
 
 ## Golden rules (read before running anything)
 
@@ -28,6 +26,9 @@ check a flag with `opencode <cmd> --help`.
   unbounded scan on purpose.
 - The opencode source repo (`packages/opencode`) tests itself with `bun test`
   and CANNOT run tests from the repo root. See `references/testing-harness.md`.
+- For Oh My Rigel work, the stronger boundary applies: build the sandbox with
+  `profiles/gabo/isolated-v2-env.mjs` and require `verdict=ISOLATED` from
+  `isolation-proof.mjs` before launch.
 
 ## Setup
 
@@ -110,8 +111,10 @@ curl -X POST -u opencode:$OPENCODE_SERVER_PASSWORD -H 'Content-Type: application
 ```
 
 A real prompt needs a configured provider, so run the watch-and-trigger pattern
-against your real server, not the isolated sandbox. Event-type catalog, the 21
-plugin hook points, and how to load a local plugin: `references/events-hooks.md`.
+against the ISOLATED sandbox server only. Never attach to the real server: the
+Rigel boundary in `.omo/rules/protect-opencode-v1.md` makes the real installation
+read-only. Use a local/mock provider inside the sandbox. Event-type catalog, the
+21 plugin hook points, and how to load a local plugin: `references/events-hooks.md`.
 Server start, auth, and routes: `references/server-api.md`.
 
 ## Case C: the TUI
@@ -124,7 +127,7 @@ This launches the TUI under tmux in an isolated sandbox, confirms it renders
 (`capture-pane`), confirms `send-keys` reaches the composer, tears the tmux
 session down, and verifies the real DB session count is unchanged.
 
-When TUI visual QA evidence is needed for a PR, follow
+When TUI visual QA evidence is needed for a change, follow
 `docs/reference/web-terminal-visual-qa.md`: render the TUI through the real
 xterm.js web terminal and screenshot it - NEVER the `tmux capture-pane` frame,
 which degrades color and CJK width. From the repository root:

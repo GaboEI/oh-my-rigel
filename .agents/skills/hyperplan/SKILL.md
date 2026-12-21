@@ -18,8 +18,8 @@ This is not consensus building. This is intellectual combat. Weakness gets expos
 Before starting, verify:
 
 1. **`team_*` tools must be available.** If they are not, STOP and tell the user:
-   > "Hyperplan requires team-mode. Set `team_mode.enabled: true` in `~/.config/opencode/oh-my-opencode.jsonc` and restart opencode, then retry."
-2. **You are running as `sisyphus` (or another lead-eligible agent).** If you are running as a planner (`prometheus`, `plan`), this skill is the wrong tool — direct the user to use `/start-work` instead.
+   > Hyperplan requires Team Mode. Follow `profiles/gabo/skills/team-mode/SKILL.md`; enable it in the Rigel V2 configuration, never by hand-editing the real installation (see `.omo/rules/real-config-before-update.md`).
+2. **You are running as a lead-eligible agent (e.g. Sisyphus).** If you are running as a planner agent, this skill is the wrong tool — use the planner's own entry point instead.
 3. **You are in the main session** (not a background subagent). Hyperplan only works as a top-level orchestration.
 
 ## THE 5 ADVERSARIAL MEMBERS — RnR & CHARACTERISTICS
@@ -367,6 +367,10 @@ The team is done debating. Your job at this phase is **distillation only** — y
 
 4. Briefly tell the user: "Adversarial distillation complete. Handing the surviving insights to the plan agent for executable plan formalization." DO NOT present this bundle as the final plan — it is raw input for Phase 6, not the deliverable.
 
+### Phase 5.5: Momus plan-critic gate
+
+Submit the insight bundle to Momus for plan-critic approval. Incorporate its corrections into the bundle before dispatch; do not hand off an unapproved bundle.
+
 ### Phase 6: MANDATORY plan agent handoff
 
 You MUST dispatch the insight bundle to the `plan` agent. The Lead does NOT write executable plans in hyperplan — that responsibility is delegated, by contract, to the dedicated planner. This separation is non-negotiable.
@@ -407,7 +411,7 @@ Hard rules for your plan:
 
 4. If the plan agent returns clarifying questions instead of a plan, forward them to the user without modification — the planner is allowed to interview before committing.
 
-The plan agent MUST save the executable plan under `.omo/plans/<slug>.md` so `/ulw-execute` can consume it. Hyperplan also presents the plan in the conversation output.
+The plan agent MUST save the executable plan under `.omo/plans/<slug>.md` so the maintainer's implementation procedure can consume it. Hyperplan also presents the plan in the conversation output.
 
 ### Phase 7: Cleanup
 
@@ -447,3 +451,4 @@ If any step fails, surface the error and suggest manual cleanup via `team_list` 
 - The skill explicitly forbids you from softening adversarial prompts. The hostility IS the mechanism.
 - The Phase 6 plan-agent handoff runs **synchronously** (`run_in_background: false`) — you wait for the planner before Phase 7 cleanup. Do NOT shut down the team until the plan agent has returned, in case the planner needs you to forward a clarifying question to a specific member (rare, but possible).
 - The plan agent does NOT have access to the team mailbox. Everything it needs must be in the bundle you dispatch. If the planner asks for additional context, you fetch it (via explore/librarian/oracle) and re-dispatch with `task_id` resume — do NOT spin up a new plan agent.
+- Delivery after approval: parallel implementation -> `juez-tester` -> Oracle rejection rounds -> direct push to `v2-mirror` with `[skip ci]` -> one-line vault note in `PORT_UPSTREAM…`.

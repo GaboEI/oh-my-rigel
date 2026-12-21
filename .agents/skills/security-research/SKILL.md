@@ -11,8 +11,7 @@ Use this skill to run a parallel security audit that separates real exploitabili
 
 Before starting, verify:
 
-1. `team_*` tools are available. If not, stop and tell the user:
-   `security-research requires team-mode. Set team_mode.enabled: true in your oh-my-openagent config, restart opencode, then retry.`
+1. `team_*` tools are available. If not, stop and point to `profiles/gabo/skills/team-mode/SKILL.md` for the Rigel V2 contract; do not hand-edit the real installation (see `.omo/rules/real-config-before-update.md`).
 2. You are in the main session, not a background subagent.
 3. You have a concrete target: repository, diff range, PR, release candidate, path list, or threat surface.
 
@@ -48,48 +47,42 @@ Create one Team Mode run with these 5 members:
 | `poc-engineer-a` | category | `unspecified-high` | Build minimal PoCs for the strongest candidate findings. |
 | `poc-engineer-b` | category | `deep-high` | Independently reproduce, falsify, or downgrade candidate findings. |
 
-Call `team_create` with an inline spec:
+Call `team_create` with the V2 shape from `profiles/gabo/skills/team-mode/SKILL.md`:
 
 ```typescript
 team_create({
-  inline_spec: {
-    name: "security-research",
-    description: "Parallel exploitability-driven security research team.",
-    members: [
-      {
-        name: "surface-hunter",
-        kind: "category",
-        category: "deep-low",
-        prompt: "You map attack surface. Enumerate entry points, trust boundaries, attacker-controlled inputs, data sinks, privilege transitions, and sensitive assets. Return evidence with file paths and exact functions. Do not assign severity unless you can name an attack path."
-      },
-      {
-        name: "auth-data-hunter",
-        kind: "category",
-        category: "ultrabrain",
-        prompt: "You hunt auth, authorization, tenant/data isolation, injection, SSRF, credential exposure, and confused-deputy flaws. Reason from attacker capability to impact. Return only findings with concrete exploit preconditions, CWE candidates, and verification steps."
-      },
-      {
-        name: "runtime-supply-hunter",
-        kind: "category",
-        category: "unspecified-high",
-        prompt: "You hunt filesystem, subprocess, archive extraction, dependency, hook execution, MCP, config, and environment-variable risks. Check path traversal, command injection, unsafe downloads, permission boundaries, and supply-chain assumptions. Cite file paths and commands used."
-      },
-      {
-        name: "poc-engineer-a",
-        kind: "category",
-        category: "unspecified-high",
-        prompt: "You build minimal safe PoCs for candidate findings. Use toy inputs and local-only execution. Your job is to prove or disprove exploitability, not to broaden scope. Report exact reproduction steps and expected output."
-      },
-      {
-        name: "poc-engineer-b",
-        kind: "category",
-        category: "deep-high",
-        prompt: "You independently reproduce candidate findings and try to falsify them. Downgrade anything without a working path. If a PoC is unsafe to run, design a safe static or dry-run proof and explain the limit."
-      }
-    ]
-  }
+  team_name: "security-research",
+  members: [
+    {
+      name: "surface-hunter",
+      category: "deep-low",
+      prompt: "You map attack surface. Enumerate entry points, trust boundaries, attacker-controlled inputs, data sinks, privilege transitions, and sensitive assets. Return evidence with file paths and exact functions. Do not assign severity unless you can name an attack path."
+    },
+    {
+      name: "auth-data-hunter",
+      category: "ultrabrain",
+      prompt: "You hunt auth, authorization, tenant/data isolation, injection, SSRF, credential exposure, and confused-deputy flaws. Reason from attacker capability to impact. Return only findings with concrete exploit preconditions, CWE candidates, and verification steps."
+    },
+    {
+      name: "runtime-supply-hunter",
+      category: "unspecified-high",
+      prompt: "You hunt filesystem, subprocess, archive extraction, dependency, hook execution, MCP, config, and environment-variable risks. Check path traversal, command injection, unsafe downloads, permission boundaries, and supply-chain assumptions. Cite file paths and commands used."
+    },
+    {
+      name: "poc-engineer-a",
+      category: "unspecified-high",
+      prompt: "You build minimal safe PoCs for candidate findings. Use toy inputs and local-only execution. Your job is to prove or disprove exploitability, not to broaden scope. Report exact reproduction steps and expected output."
+    },
+    {
+      name: "poc-engineer-b",
+      category: "deep-high",
+      prompt: "You independently reproduce candidate findings and try to falsify them. Downgrade anything without a working path. If a PoC is unsafe to run, design a safe static or dry-run proof and explain the limit."
+    }
+  ]
 })
 ```
+
+Do NOT pass `inline_spec`, `teamName`, `lead` or `sessionGroups`: the V2 runtime rejects them by name.
 
 If a category is unavailable, retry once by replacing only that category with `unspecified-high`. Do not reduce the team below 5 members.
 
@@ -192,6 +185,8 @@ For each finding:
 ### Residual Risk
 - What was not tested and why.
 ```
+
+Before reporting, hand the surviving findings to Oracle for an independent rejection round; incorporate corrections before any commit.
 
 ## Output Rules
 

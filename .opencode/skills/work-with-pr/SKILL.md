@@ -1,9 +1,15 @@
 ---
 name: work-with-pr
-description: "Full PR lifecycle in a fresh task-owned git worktree: implement via the ulw-loop skill with mandatory evidence-bound manual QA → reviewer-readable English PR → verification loop (CI + Cubic, where Cubic is skipped only when its quota is exhausted) → merge by default → worktree cleanup. Decomposes one task into the smallest atomic, independently-mergeable PRs and builds the independent ones concurrently via one worktree per PR driven by parallel subagents or a team. Unbounded loop: any failing gate sends you back to fix-and-re-QA inside that PR's worktree. Use whenever implementation work needs to land as a PR. Triggers: 'create a PR', 'implement and PR', 'work on this and make a PR', 'implement issue', 'land this as a PR', 'split into atomic PRs', 'parallel PRs', 'work-with-pr', 'PR workflow', 'implement end to end', even when user just says 'implement X' if the context implies PR delivery."
+description: "Upstream npm work only — Full PR lifecycle in a fresh task-owned git worktree: implement via the ulw-loop skill with mandatory evidence-bound manual QA → reviewer-readable English PR → verification loop (CI + Cubic, where Cubic is skipped only when its quota is exhausted) → merge by default → worktree cleanup. Decomposes one task into the smallest atomic, independently-mergeable PRs and builds the independent ones concurrently via one worktree per PR driven by parallel subagents or a team. Unbounded loop: any failing gate sends you back to fix-and-re-QA inside that PR's worktree. Use whenever implementation work needs to land as a PR. Triggers: 'create a PR', 'implement and PR', 'work on this and make a PR', 'implement issue', 'land this as a PR', 'split into atomic PRs', 'parallel PRs', 'work-with-pr', 'PR workflow', 'implement end to end', even when user just says 'implement X' if the context implies PR delivery."
 ---
 
 # Work With PR — Full PR Lifecycle
+
+## Scope guard — Oh My Rigel is NOT a PR repository
+
+This skill governs upstream npm work (`oh-my-opencode` / `oh-my-openagent`) that lands as a PR. It does NOT apply to `GaboEI/oh-my-rigel` (`v2-mirror`), which delivers by direct commit and push with `[skip ci]` under `.omo/rules/ci-on-maintainer-request.md`.
+
+For Rigel the procedure is: plan in `.omo/plans/` → Momus → parallel implementation → `juez-tester` → Oracle → direct push with `[skip ci]` → a line in `PORT_UPSTREAM…`.
 
 You are executing a complete PR lifecycle: from fresh task-owned worktree setup, through `ulw-loop`-driven implementation with evidence-bound manual QA, PR creation, and an unbounded verification loop until the PR is merged. The loop has two gates — CI and Cubic — and a failing gate sends you back into that PR's worktree to fix and re-QA. You keep cycling until every active gate passes at once.
 
@@ -196,6 +202,8 @@ while true:
 
 ### Gate A: CI Checks
 
+> CI and Cubic gates are upstream-only; in this repo CI is opt-in and `gh pr checks` is forbidden unless the maintainer orders it.
+
 CI is the fastest feedback loop. Subscribe to its completion via `monitor` — never block a model round-trip on `gh pr checks --watch`.
 
 ```
@@ -225,6 +233,8 @@ gh run view "$RUN_ID" --log-failed
 Read the logs, then fix per the iteration discipline below.
 
 ### Gate B: Cubic Approval
+
+> CI and Cubic gates are upstream-only; in this repo CI is opt-in and `gh pr checks` is forbidden unless the maintainer orders it.
 
 Cubic (`cubic-dev-ai[bot]`) is an automated review bot that comments on PRs. It does NOT use GitHub's APPROVED review state — instead it posts comments with issue counts and confidence scores.
 
@@ -388,7 +398,8 @@ git rebase "origin/$BASE_BRANCH"
 |-----------|-------------|----------|
 | Working in main worktree instead of isolated worktree | Pollutes user's working directory, may destroy uncommitted work | CRITICAL |
 | Committing or pushing without manual-QA evidence on disk | "Tests pass" never proves the feature works; the repo forbids it for OpenCode/Codex-touching changes | CRITICAL |
-| Pushing directly to dev/master | Bypasses review entirely | CRITICAL |
+| Pushing directly to dev/master on the upstream repo without review | Bypasses review there | CRITICAL |
+| Using this PR lifecycle for Rigel `v2-mirror` work | Wrong delivery model; use direct push with `[skip ci]` | CRITICAL |
 | Skipping CI gate after code changes | Cubic may pass on stale code | CRITICAL |
 | Skipping Cubic because it found issues | Only an exhausted quota justifies a skip; real issues must be fixed and re-pushed | HIGH |
 | Fixing unrelated code during verification loop | Scope creep causes new failures | HIGH |
