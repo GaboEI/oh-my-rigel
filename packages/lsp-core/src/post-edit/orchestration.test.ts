@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	collectPostEditDiagnostics,
 	createPostEditNotConfiguredCache,
+	postEditFreshnessOutcome,
 	resetPostEditNotConfiguredCache,
 } from "./orchestration.js";
 
@@ -153,5 +154,49 @@ describe("collectPostEditDiagnostics", () => {
 		expect(first.blocks).toEqual([{ filePath: "a.foo", diagnostics: "LSP server 'foo' for .foo is NOT INSTALLED." }]);
 		expect(second.blocks).toEqual([{ filePath: "b.foo", diagnostics: "daemon unavailable" }]);
 		expect([...cache.notConfiguredExtensions]).toEqual([]);
+	});
+});
+
+describe("postEditFreshnessOutcome", () => {
+	it("#given unconfirmed details with zero diagnostics #when post-edit diagnostics are collected #then the outcome is guidance and does not block", async () => {
+		const outcome = postEditFreshnessOutcome(
+			{ unconfirmed: "Diagnostics were not republished.", totalDiagnostics: 0 },
+			"No diagnostics found",
+		);
+
+		const result = await collectPostEditDiagnostics({
+			filePaths: ["a.ts"],
+			runDiagnostics: async () => outcome,
+		});
+
+		expect(outcome).toEqual({
+			kind: "unconfirmed",
+			text: "No diagnostics found",
+			totalDiagnostics: 0,
+		});
+		expect(result.blocks).toEqual([]);
+		expect(result.observations).toEqual([{ filePath: "a.ts", kind: "guidance" }]);
+	});
+
+	it("#given unconfirmed details with diagnostics #when post-edit diagnostics are collected #then the stale diagnostics block", async () => {
+		const outcome = postEditFreshnessOutcome(
+			{ unconfirmed: "Diagnostics were not republished.", totalDiagnostics: 1 },
+			"error[typescript] (2322) at 1:1: stale error",
+		);
+
+		const result = await collectPostEditDiagnostics({
+			filePaths: ["a.ts"],
+			runDiagnostics: async () => outcome,
+		});
+
+		expect(result.blocks).toEqual([
+			{ filePath: "a.ts", diagnostics: "error[typescript] (2322) at 1:1: stale error" },
+		]);
+		expect(result.observations).toEqual([{ filePath: "a.ts", kind: "block" }]);
+	});
+
+	it("#given details without an unconfirmed marker #when post-edit freshness is classified #then the original text is kept", () => {
+		expect(postEditFreshnessOutcome({ totalDiagnostics: 0 }, "No diagnostics found")).toBe("No diagnostics found");
+		expect(postEditFreshnessOutcome(undefined, "diagnostic text")).toBe("diagnostic text");
 	});
 });

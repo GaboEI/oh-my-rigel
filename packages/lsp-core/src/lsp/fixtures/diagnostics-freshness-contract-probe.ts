@@ -107,9 +107,13 @@ try {
 		outcome: "stale",
 		items: staleResult.items.map((entry) => entry.message),
 		transientError: staleResult.transientError ?? null,
-		ok: staleResult.items.length === 0 && staleResult.transientError?.kind === "freshness_timeout",
+		unconfirmed: staleResult.unconfirmed?.kind ?? null,
+		ok:
+			JSON.stringify(staleResult.items) === JSON.stringify([diagnostic("stale")])
+			&& staleResult.transientError === undefined
+			&& staleResult.unconfirmed?.kind === "not_republished",
 	};
-	requireProbe(staleEvidence.ok, "stale diagnostics unexpectedly satisfied the current request");
+	requireProbe(staleEvidence.ok, "stale diagnostics were not returned as unconfirmed previous publish");
 
 	const future = await harness.makeClient(
 		{
@@ -131,7 +135,11 @@ try {
 		outcome: "future",
 		items: futureResult.items.map((entry) => entry.message),
 		transientError: futureResult.transientError ?? null,
-		ok: futureResult.items.length === 0 && futureResult.transientError?.kind === "freshness_timeout",
+		unconfirmed: futureResult.unconfirmed?.kind ?? null,
+		ok:
+			futureResult.items.length === 0
+			&& futureResult.unconfirmed === undefined
+			&& futureResult.transientError?.kind === "freshness_timeout",
 	};
 	requireProbe(futureEvidence.ok, "future diagnostics unexpectedly satisfied the current request");
 

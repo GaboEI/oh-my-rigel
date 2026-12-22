@@ -307,6 +307,45 @@ describe("codex PostToolUse hook", () => {
 		expect(output).toBe("");
 	});
 
+	it("#given unconfirmed post-edit diagnostics are empty #when the hook runs #then it stays silent", async () => {
+		const output = await runLspPostToolUseHook(
+			{
+				tool_name: "write",
+				tool_input: { path: "src/clean.ts" },
+				tool_response: { ok: true },
+			},
+			async () => ({
+				kind: "unconfirmed",
+				text: "No diagnostics found",
+				totalDiagnostics: 0,
+			}),
+		);
+
+		expect(output).toBe("");
+	});
+
+	it("#given unconfirmed post-edit diagnostics contain errors #when the hook runs #then it blocks with the diagnostics", async () => {
+		const output = await runLspPostToolUseHook(
+			{
+				tool_name: "write",
+				tool_input: { path: "src/broken.ts" },
+				tool_response: { ok: true },
+			},
+			async () => ({
+				kind: "unconfirmed",
+				text: "error[typescript] (2322) at 1:1: stale error",
+				totalDiagnostics: 1,
+			}),
+		);
+
+		const parsed: unknown = JSON.parse(output);
+		if (!isPostToolUseHookOutput(parsed)) throw new TypeError("Expected PostToolUse hook output");
+		expect(parsed.reason).toBe(
+			"LSP diagnostics after editing src/broken.ts:\n\n" +
+				"- error[typescript] (2322) at 1:1: stale error",
+		);
+	});
+
 	it("#given Codex canonical context-window transcript and large diagnostics #when the hook blocks #then it caps injected feedback", async () => {
 		const root = mkdtempSync(path.join(tmpdir(), "codex-lsp-context-pressure-"));
 		tempDirs.push(root);

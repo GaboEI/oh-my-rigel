@@ -32,6 +32,10 @@ export interface LspDiagnosticsResult {
 		readonly kind: "freshness_timeout";
 		readonly message: string;
 	};
+	readonly unconfirmed?: {
+		readonly kind: "not_republished";
+		readonly message: string;
+	};
 }
 
 export interface LspClientOptions extends LspClientTimeoutOptions {
@@ -277,6 +281,16 @@ export class LspClient extends LspClientConnection {
 				if (!this.isDiagnosticPullSupported() && snapshot.publishGeneration === 0) {
 					const cached = this.documents.getPullCache(snapshot);
 					return { items: cached === null ? [] : [...cached.diagnostics] };
+				}
+				const previousPublish = this.documents.previousPublish(snapshot);
+				if (previousPublish !== null) {
+					return {
+						items: [...previousPublish.diagnostics],
+						unconfirmed: {
+							kind: "not_republished",
+							message: `Diagnostics for ${absPath} were not republished after the latest change; showing the last published results.`,
+						},
+					};
 				}
 				return this.freshnessTimeout(absPath);
 			}

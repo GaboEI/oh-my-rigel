@@ -107,8 +107,9 @@ describe("LspClient diagnostics freshness", () => {
 		clock.advanceBy(300);
 		const result = await pending;
 
-		expect(result.items).toEqual([]);
-		expect(result.transientError?.kind).toBe("freshness_timeout");
+		expect(result.items).toEqual([diagnostic("pre-generation-versionless")]);
+		expect(result.unconfirmed?.kind).toBe("not_republished");
+		expect(result.transientError).toBeUndefined();
 	});
 
 	it("#given stale and future publish versions #when diagnostics target the current version #then neither stale nor future diagnostics satisfy the request", async () => {
@@ -141,8 +142,9 @@ describe("LspClient diagnostics freshness", () => {
 		staleClock.advanceBy(100);
 		const staleResult = await stalePending;
 
-		expect(staleResult.items).toEqual([]);
-		expect(staleResult.transientError?.kind).toBe("freshness_timeout");
+		expect(staleResult.items).toEqual([diagnostic("stale")]);
+		expect(staleResult.transientError).toBeUndefined();
+		expect(staleResult.unconfirmed?.kind).toBe("not_republished");
 
 		await harness.cleanup();
 
@@ -176,6 +178,7 @@ describe("LspClient diagnostics freshness", () => {
 		const futureResult = await futurePending;
 
 		expect(futureResult.items).toEqual([]);
+		expect(futureResult.unconfirmed).toBeUndefined();
 		expect(futureResult.transientError?.kind).toBe("freshness_timeout");
 	});
 

@@ -1,5 +1,7 @@
 import { contextCwd } from "../request-context.js";
-import { getDisabledServerIds, getMergedServers } from "./config-loader.js";
+import { getDisabledServerIds, getMergedServers, type ServerWithSource } from "./config-loader.js";
+import { withHostJsRuntime } from "./host-js-runtime.js";
+import { nativeTypescriptCommand, nativeTypescriptSearchDirectory } from "./native-typescript.js";
 import { BUILTIN_SERVERS, LSP_INSTALL_HINTS } from "./server-definitions.js";
 import { isServerInstalled, resolveServerBinary } from "./server-installation.js";
 import type { ServerLookupResult } from "./types.js";
@@ -12,37 +14,56 @@ function withResolvedCommand(command: string[], binaryPath: string): string[] {
 	return [binaryPath, ...command.slice(1)];
 }
 
-export function findServerForExtension(ext: string): ServerLookupResult {
+function usesBuiltinCommand(server: ServerWithSource): boolean {
+	if (!server.inheritsBuiltinCommand) return false;
+	const builtin = BUILTIN_SERVERS[server.id]?.command;
+	return (
+		builtin !== undefined &&
+		builtin.length === server.command.length &&
+		builtin.every((part, index) => part === server.command[index])
+	);
+}
+
+function foundServerResult(
+	server: ServerWithSource,
+	command: string[],
+	initialization: Record<string, unknown> | undefined,
+): ServerLookupResult {
+	return {
+		status: "found",
+		server: {
+			id: server.id,
+			command,
+			extensions: server.extensions,
+			priority: server.priority,
+			...(server.env === undefined ? {} : { env: server.env }),
+			...(initialization === undefined ? {} : { initialization }),
+		},
+	};
+}
+
+export function findServerForExtension(ext: string, targetPath?: string): ServerLookupResult {
 	const servers = getMergedServers();
 	const workingDirectory = contextCwd();
+	const searchDirectory = nativeTypescriptSearchDirectory(targetPath, workingDirectory);
 
 	for (const server of servers) {
 		if (!server.extensions.includes(ext)) continue;
+		const nativeCommand = nativeTypescriptCommand(server, searchDirectory);
+		if (nativeCommand !== null) {
+			return foundServerResult(
+				server,
+				usesBuiltinCommand(server) ? withHostJsRuntime(server.id, nativeCommand) : nativeCommand,
+				server.configuredInitialization,
+			);
+		}
 		const binaryPath = resolveServerBinary(server.command, workingDirectory);
 		if (binaryPath !== null) {
-			const resolvedServer = {
-				id: server.id,
-				command: withResolvedCommand(server.command, binaryPath),
-				extensions: server.extensions,
-				priority: server.priority,
-			};
-			if (server.env !== undefined) {
-				return {
-					status: "found",
-					server: {
-						...resolvedServer,
-						env: server.env,
-						...(server.initialization === undefined ? {} : { initialization: server.initialization }),
-					},
-				};
-			}
-			return {
-				status: "found",
-				server: {
-					...resolvedServer,
-					...(server.initialization === undefined ? {} : { initialization: server.initialization }),
-				},
-			};
+			const resolvedCommand = withResolvedCommand(server.command, binaryPath);
+			const command = usesBuiltinCommand(server)
+				? withHostJsRuntime(server.id, resolvedCommand)
+				: resolvedCommand;
+			return foundServerResult(server, command, server.initialization);
 		}
 	}
 
@@ -83,6 +104,7 @@ export function getAllServers(): ServerStatus[] {
 	const servers = getMergedServers();
 	const disabled = getDisabledServerIds();
 	const workingDirectory = contextCwd();
+	const searchDirectory = nativeTypescriptSearchDirectory(undefined, workingDirectory);
 
 	const result: ServerStatus[] = [];
 	const seen = new Set<string>();
@@ -91,7 +113,9 @@ export function getAllServers(): ServerStatus[] {
 		if (seen.has(server.id)) continue;
 		result.push({
 			id: server.id,
-			installed: isServerInstalled(server.command, workingDirectory),
+			installed:
+				isServerInstalled(server.command, workingDirectory) ||
+				nativeTypescriptCommand(server, searchDirectory) !== null,
 			extensions: server.extensions,
 			disabled: false,
 			source: server.source,

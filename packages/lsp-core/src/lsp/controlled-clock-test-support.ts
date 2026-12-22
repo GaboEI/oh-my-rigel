@@ -87,4 +87,22 @@ export class ControlledClock implements TimerProvider {
 			if (timer && !timer.cancelled) timer.callback();
 		}
 	}
+
+	repeatEvery(callback: () => void, intervalMs: number): () => void {
+		let handle: ReturnType<typeof setTimeout> | undefined;
+		let cancelled = false;
+		const schedule = (): void => {
+			if (cancelled) return;
+			handle = this.setTimeout(() => {
+				if (cancelled) return;
+				schedule();
+				callback();
+			}, intervalMs);
+		};
+		schedule();
+		return () => {
+			cancelled = true;
+			if (handle !== undefined) this.clearTimeout(handle);
+		};
+	}
 }

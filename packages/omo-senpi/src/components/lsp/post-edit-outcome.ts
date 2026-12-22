@@ -1,4 +1,4 @@
-import type { PostEditDiagnosticsOutcome } from "@oh-my-opencode/lsp-core/post-edit"
+import { postEditFreshnessOutcome, type PostEditDiagnosticsOutcome } from "@oh-my-opencode/lsp-core/post-edit"
 
 interface DaemonToolResult {
 	readonly content: readonly { readonly type: string; readonly text?: string }[]
@@ -11,13 +11,17 @@ export function postEditOutcomeFromDaemonResult(result: DaemonToolResult): PostE
 		.map((block) => block.text)
 		.join("\n")
 	const availability = availabilityDetails(result.details)
-	if (availability === undefined) return text
-	if (availability["kind"] === "not_configured") {
-		const extension = availability["extension"]
-		return typeof extension === "string" ? { kind: "not_configured", extension } : text
+	if (availability !== undefined) {
+		if (availability["kind"] === "not_configured") {
+			const extension = availability["extension"]
+			if (typeof extension === "string") return { kind: "not_configured", extension }
+		}
+		if (availability["kind"] === "not_installed") {
+			const outcome = notInstalledOutcome(availability, text)
+			if (outcome !== undefined) return outcome
+		}
 	}
-	if (availability["kind"] === "not_installed") return notInstalledOutcome(availability, text) ?? text
-	return text
+	return postEditFreshnessOutcome(result.details, text)
 }
 
 function notInstalledOutcome(availability: Record<string, unknown>, text: string): PostEditDiagnosticsOutcome | undefined {

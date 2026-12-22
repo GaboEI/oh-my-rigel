@@ -58,7 +58,7 @@ describe("directory diagnostics", () => {
 		}
 	});
 
-	it("#given directory diagnostics are aborted after one file #when the worker loops #then no later file is scheduled", async () => {
+	it("#given directory diagnostics are aborted after one file #when the worker loops #then the abort is propagated without scheduling later files or returning partial output", async () => {
 		const workspace = mkdtempSync(join(tmpdir(), "lsp-directory-diag-cancel-"));
 		const controller = new AbortController();
 		const visited: string[] = [];
@@ -80,7 +80,7 @@ describe("directory diagnostics", () => {
 		};
 
 		try {
-			const result = await aggregateDiagnosticsForDirectory(workspace, ".ts", "all", 3, {
+			const aggregation = aggregateDiagnosticsForDirectory(workspace, ".ts", "all", 3, {
 				manager: manager as never,
 				listFiles: () => files,
 				workspaceRoot: workspace,
@@ -89,7 +89,7 @@ describe("directory diagnostics", () => {
 				signal: controller.signal,
 			});
 
-			expect(result.totalDiagnostics).toBe(0);
+			await expect(aggregation).rejects.toHaveProperty("name", "AbortError");
 			expect(visited).toEqual([firstFile]);
 		} finally {
 			rmSync(workspace, { recursive: true, force: true });

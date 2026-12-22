@@ -86,6 +86,57 @@ describe("WorkspaceDocumentState published diagnostics under a re-encoded uri", 
 	});
 });
 
+describe("WorkspaceDocumentState previousPublish", () => {
+	it("#given a publish for the current version #when previousPublish runs #then it returns null until the document advances", async () => {
+		const documents = makeDocuments();
+		const source = makeSourceFile("previous-version");
+		await documents.openFile(source);
+		const current = documents.captureDiagnosticSnapshot(source);
+		if (!current) throw new Error("expected a snapshot");
+		documents.recordPublishedDiagnostics({ uri: current.uri, diagnostics: [diagnostic], version: current.version });
+
+		expect(documents.previousPublish(current)).toBeNull();
+		writeFileSync(source, "const value = 2;\n", "utf-8");
+		await documents.openFile(source);
+		const next = documents.captureDiagnosticSnapshot(source);
+		if (!next) throw new Error("expected the next snapshot");
+		expect(documents.previousPublish(next)?.diagnostics).toEqual([diagnostic]);
+	});
+
+	it("#given a publish for a later version #when previousPublish runs #then the future publish is not returned", async () => {
+		const documents = makeDocuments();
+		const source = makeSourceFile("future-version");
+		await documents.openFile(source);
+		const snapshot = documents.captureDiagnosticSnapshot(source);
+		if (!snapshot) throw new Error("expected a snapshot");
+		documents.recordPublishedDiagnostics({
+			uri: snapshot.uri,
+			diagnostics: [diagnostic],
+			version: snapshot.version + 2,
+		});
+
+		expect(documents.previousPublish(snapshot)).toBeNull();
+	});
+
+	it("#given a versionless publish from an earlier generation #when previousPublish runs for a later generation #then it returns that publish", async () => {
+		const documents = makeDocuments();
+		const source = makeSourceFile("previous-generation");
+		await documents.openFile(source);
+		const first = documents.captureDiagnosticSnapshot(source);
+		if (!first) throw new Error("expected a snapshot");
+		documents.recordPublishedDiagnostics({ uri: first.uri, diagnostics: [diagnostic] });
+
+		writeFileSync(source, "const value = 2;\n", "utf-8");
+		await documents.openFile(source);
+		const second = documents.captureDiagnosticSnapshot(source);
+		if (!second) throw new Error("expected the later snapshot");
+		expect(documents.previousPublish(second)?.diagnostics).toEqual([diagnostic]);
+
+		documents.recordPublishedDiagnostics({ uri: second.uri, diagnostics: [diagnostic] });
+		expect(documents.previousPublish(first)).toBeNull();
+	});
+});
+
 describe("WorkspaceDocumentState watched-file bounds", () => {
 	it("#given more closed-file mutations than one batch #when synchronized #then every notification stays bounded", async () => {
 		const notifications: unknown[] = [];

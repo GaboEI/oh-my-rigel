@@ -21,6 +21,8 @@ type ConfigSource = "project" | "user";
 
 export interface ServerWithSource extends ResolvedServer {
 	source: "project" | "user" | "builtin";
+	inheritsBuiltinCommand: boolean;
+	configuredInitialization?: Record<string, unknown>;
 }
 
 export function getConfigPaths(): { project: string; user: string } {
@@ -106,6 +108,8 @@ export function getMergedServers(): ServerWithSource[] {
 			extensions: config.extensions,
 			priority: -100,
 			source: "builtin",
+			inheritsBuiltinCommand: true,
+			...(config.initialization === undefined ? {} : { initialization: config.initialization }),
 		});
 	}
 
@@ -126,41 +130,62 @@ function createServerFromEntry(id: string, entry: LspEntry, source: ConfigSource
 	const builtin = BUILTIN_SERVERS[id];
 	if (source === "project") {
 		if (!builtin) return null;
-		const server = createServer({
+		const inheritsBuiltinCommand = entry.command === undefined;
+		const initialization = inheritsBuiltinCommand
+			? mergeInitialization(builtin.initialization, entry.initialization)
+			: entry.initialization;
+		return createServer({
 			id,
 			command: builtin.command,
 			extensions: entry.extensions ?? builtin.extensions,
 			priority: entry.priority ?? 0,
 			source,
+			inheritsBuiltinCommand,
+			...(entry.initialization === undefined ? {} : { configuredInitialization: entry.initialization }),
+			...(initialization === undefined ? {} : { initialization }),
 		});
-		if (entry.initialization !== undefined) {
-			server.initialization = entry.initialization;
-		}
-		return server;
 	}
 
 	if (entry.command && entry.extensions) {
-		const server = createServer({
+		return createServer({
 			id,
 			command: entry.command,
 			extensions: entry.extensions,
 			priority: entry.priority ?? 0,
 			source,
+			inheritsBuiltinCommand: false,
+			...(entry.env === undefined ? {} : { env: entry.env }),
+			...(entry.initialization === undefined
+				? {}
+				: { initialization: entry.initialization, configuredInitialization: entry.initialization }),
 		});
-		applyOptionalServerFields(server, entry);
-		return server;
 	}
 
 	if (!builtin) return null;
-	const server = createServer({
+	const inheritsBuiltinCommand = entry.command === undefined;
+	const initialization = inheritsBuiltinCommand
+		? mergeInitialization(builtin.initialization, entry.initialization)
+		: entry.initialization;
+	return createServer({
 		id,
 		command: entry.command ?? builtin.command,
 		extensions: entry.extensions ?? builtin.extensions,
 		priority: entry.priority ?? 0,
 		source,
+		inheritsBuiltinCommand,
+		...(entry.env === undefined ? {} : { env: entry.env }),
+		...(entry.initialization === undefined ? {} : { configuredInitialization: entry.initialization }),
+		...(initialization === undefined ? {} : { initialization }),
 	});
-	applyOptionalServerFields(server, entry);
-	return server;
+}
+
+function mergeInitialization(
+	builtin: Record<string, unknown> | undefined,
+	entry: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	if (builtin === undefined) return entry;
+	if (entry === undefined) return builtin;
+	return { ...builtin, ...entry };
 }
 
 function createServer(input: {
@@ -169,8 +194,10 @@ function createServer(input: {
 	readonly extensions: string[];
 	readonly priority: number;
 	readonly source: ConfigSource;
+	readonly inheritsBuiltinCommand: boolean;
 	readonly env?: Record<string, string>;
 	readonly initialization?: Record<string, unknown>;
+	readonly configuredInitialization?: Record<string, unknown>;
 }): ServerWithSource {
 	const server: ServerWithSource = {
 		id: input.id,
@@ -178,6 +205,7 @@ function createServer(input: {
 		extensions: input.extensions,
 		priority: input.priority,
 		source: input.source,
+		inheritsBuiltinCommand: input.inheritsBuiltinCommand,
 	};
 	if (input.env !== undefined) {
 		server.env = input.env;
@@ -185,16 +213,10 @@ function createServer(input: {
 	if (input.initialization !== undefined) {
 		server.initialization = input.initialization;
 	}
+	if (input.configuredInitialization !== undefined) {
+		server.configuredInitialization = input.configuredInitialization;
+	}
 	return server;
-}
-
-function applyOptionalServerFields(server: ServerWithSource, entry: LspEntry): void {
-	if (entry.env !== undefined) {
-		server.env = entry.env;
-	}
-	if (entry.initialization !== undefined) {
-		server.initialization = entry.initialization;
-	}
 }
 
 function isConfigJson(value: unknown): value is ConfigJson {

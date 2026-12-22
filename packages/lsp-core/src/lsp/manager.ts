@@ -1,4 +1,6 @@
 import { reportBestEffortCleanupError } from "./cleanup-errors.js";
+import { type ClientIdentity, lspClientKey } from "./client-key.js";
+import { awaitWithSignal, ClientStartups, type ManagedClient, type StartupRequest } from "./client-startup.js";
 import { LspClient } from "./client.js";
 import {
 	CLIENT_RESPAWN_COOLDOWN_MS,
@@ -10,17 +12,8 @@ import {
 } from "./constants.js";
 import { LspClientRespawnBudgetExceededError } from "./errors.js";
 import { installProcessSignalCleanup } from "./process-signal-cleanup.js";
+import { realTimerProvider, type TimerProvider } from "./timer-provider.js";
 import type { ResolvedServer } from "./types.js";
-
-interface ManagedClient {
-	client: LspClient;
-	refCount: number;
-	pendingWaiters: number;
-	lastUsedAt: number;
-	initPromise: Promise<void> | null;
-	isInitializing: boolean;
-	initializingSince: number | null;
-}
 
 interface RespawnBudget {
 	deadGenerations: number;
@@ -45,45 +38,19 @@ export interface LspManagerOptions {
 	reaperIntervalMs?: number;
 	clientFactory?: (root: string, server: ResolvedServer) => LspClient;
 	now?: () => number;
+	timerProvider?: TimerProvider;
 }
 
 async function stopClientBestEffort(client: LspClient): Promise<void> {
 	try {
 		await client.stop();
 	} catch (error) {
-		reportBestEffortCleanupError("client stop", error);
-	}
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-	if (!signal) return promise;
-	return new Promise<T>((resolve, reject) => {
-		let settled = false;
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			reject(new DOMException("Aborted", "AbortError"));
-		};
-		if (signal.aborted) {
-			onAbort();
-			return;
+		if (error instanceof Error) {
+			reportBestEffortCleanupError("client stop", error);
+		} else {
+			reportBestEffortCleanupError("client stop", String(error));
 		}
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then(
-			(value) => {
-				if (settled) return;
-				settled = true;
-				signal.removeEventListener("abort", onAbort);
-				resolve(value);
-			},
-			(err) => {
-				if (settled) return;
-				settled = true;
-				signal.removeEventListener("abort", onAbort);
-				reject(err);
-			},
-		);
-	});
+	}
 }
 
 export class LspManager {
@@ -91,7 +58,9 @@ export class LspManager {
 	/** In-flight stops per key; getClient awaits these instead of spawning a duplicate client. */
 	private readonly pendingStops = new Map<string, Promise<void>>();
 	private readonly respawnBudgets = new Map<string, RespawnBudget>();
-	private reaperHandle: NodeJS.Timeout | null = null;
+	private readonly startups: ClientStartups;
+	private readonly timerProvider: TimerProvider;
+	private reaperDispose: (() => void) | null = null;
 	private signalDisposer: (() => void) | null = null;
 	private disposed = false;
 
@@ -108,24 +77,23 @@ export class LspManager {
 		this.maxResidentClients = options.maxResidentClients ?? MAX_RESIDENT_CLIENTS;
 		this.reaperIntervalMs = options.reaperIntervalMs ?? REAPER_INTERVAL_MS;
 		this.clientFactory = options.clientFactory ?? ((root, server) => new LspClient(root, server));
-		this.now = options.now ?? (() => Date.now());
+		this.timerProvider = options.timerProvider ?? realTimerProvider;
+		this.startups = new ClientStartups(this.timerProvider);
+		this.now = options.now ?? (() => this.timerProvider.now());
 
 		this.startReaper();
 		this.signalDisposer = installProcessSignalCleanup(() => this.stopAll());
 	}
 
 	private startReaper(): void {
-		if (this.reaperHandle) return;
-		this.reaperHandle = setInterval(() => {
+		if (this.reaperDispose !== null) return;
+		this.reaperDispose = this.timerProvider.repeatEvery(() => {
 			this.reapStale();
 		}, this.reaperIntervalMs);
-		if (typeof this.reaperHandle.unref === "function") {
-			this.reaperHandle.unref();
-		}
 	}
 
-	private getKey(root: string, serverId: string): string {
-		return `${root}::${serverId}`;
+	private getKey(root: string, server: ClientIdentity): string {
+		return lspClientKey(root, server);
 	}
 
 	/**
@@ -223,216 +191,195 @@ export class LspManager {
 		return candidate;
 	}
 
-	private async tryDeleteIfOrphaned(key: string, managed: ManagedClient): Promise<void> {
-		if (
-			managed.refCount === 0 &&
-			managed.pendingWaiters === 0 &&
-			!managed.isInitializing &&
-			this.clients.get(key) === managed
-		) {
-			this.clients.delete(key);
-			await this.tombstoneStop(key, managed.client);
-		}
-	}
-
-	async getClient(root: string, server: ResolvedServer, signal?: AbortSignal): Promise<LspClient> {
-		if (this.disposed) {
-			throw new Error("LspManager has been disposed");
-		}
-		signal?.throwIfAborted();
-
-		const key = this.getKey(root, server.id);
-		for (;;) {
-			const pendingStop = this.pendingStops.get(key);
-			if (pendingStop === undefined) break;
-			await awaitWithSignal(pendingStop, signal);
-			signal?.throwIfAborted();
-		}
-		if (this.disposed) {
-			throw new Error("LspManager has been disposed");
-		}
-
-		let managed = this.clients.get(key);
-
-		if (managed) {
-			const t = this.now();
-			if (
-				managed.isInitializing &&
-				managed.initializingSince !== null &&
-				t - managed.initializingSince > this.initTimeoutMs
-			) {
-				this.clients.delete(key);
-				await this.tombstoneStop(key, managed.client);
-				managed = undefined;
-			}
-		}
-
-		if (managed) {
-			if (managed.initPromise) {
-				managed.pendingWaiters++;
-				try {
-					await awaitWithSignal(managed.initPromise, signal);
-				} catch (err) {
-					managed.pendingWaiters--;
-					await this.tryDeleteIfOrphaned(key, managed);
-					throw err;
-				}
-				managed.pendingWaiters--;
-			}
-
-			if (signal?.aborted) {
-				await this.tryDeleteIfOrphaned(key, managed);
-				signal.throwIfAborted();
-			}
-
-			if (!managed.client.isAlive()) {
-				this.recordDeadGeneration(key);
-				if (this.clients.get(key) === managed) {
-					this.clients.delete(key);
-				}
-				await this.tombstoneStop(key, managed.client);
-				return this.getClient(root, server, signal);
-			}
-
-			this.markHealthyGeneration(key);
-			managed.refCount++;
-			managed.lastUsedAt = this.now();
-			return managed.client;
-		}
-
-		this.evictForAdmission();
-		this.ensureRespawnAllowed(key, root, server.id);
-
+	private startClient(key: string, root: string, server: ResolvedServer): ManagedClient {
 		const client = this.clientFactory(root, server);
 		const initStartedAt = this.now();
+		const managed: ManagedClient = {
+			root,
+			serverId: server.id,
+			client,
+			refCount: 0,
+			pendingWaiters: 0,
+			lastUsedAt: initStartedAt,
+			initPromise: null,
+			isInitializing: true,
+			initializingSince: initStartedAt,
+		};
 		const initPromise = (async () => {
 			await client.start();
 			await client.initialize();
 		})();
-
-		const newManaged: ManagedClient = {
-			client,
-			refCount: 0,
-			pendingWaiters: 1,
-			lastUsedAt: initStartedAt,
-			initPromise,
-			isInitializing: true,
-			initializingSince: initStartedAt,
-		};
-		this.clients.set(key, newManaged);
-
-		try {
-			await awaitWithSignal(initPromise, signal);
-		} catch (err) {
-			newManaged.pendingWaiters--;
-			if (this.clients.get(key) === newManaged) {
-				this.clients.delete(key);
-			}
-			await this.tombstoneStop(key, client);
-			throw err;
-		}
-
-		newManaged.pendingWaiters--;
-		newManaged.isInitializing = false;
-		newManaged.initializingSince = null;
-		newManaged.initPromise = null;
-
-		if (signal?.aborted) {
-			await this.tryDeleteIfOrphaned(key, newManaged);
-			signal.throwIfAborted();
-		}
-
-		if (!client.isAlive()) {
-			this.recordDeadGeneration(key);
-			if (this.clients.get(key) === newManaged) {
-				this.clients.delete(key);
-			}
-			await this.tombstoneStop(key, client);
-			return this.getClient(root, server, signal);
-		}
-
-		this.markHealthyGeneration(key);
-		newManaged.refCount++;
-		newManaged.lastUsedAt = this.now();
-		return client;
+		managed.initPromise = initPromise;
+		this.clients.set(key, managed);
+		void initPromise.then(
+			() => this.settleStartup(key, managed, true),
+			() => this.settleStartup(key, managed, false),
+		);
+		return managed;
 	}
 
-	releaseClient(root: string, serverId: string): void {
-		const key = this.getKey(root, serverId);
+	private settleStartup(key: string, managed: ManagedClient, succeeded: boolean): void {
+		if (this.clients.get(key) !== managed) return;
+		if (succeeded) {
+			managed.isInitializing = false;
+			managed.initializingSince = null;
+			managed.initPromise = null;
+			managed.lastUsedAt = this.now();
+			return;
+		}
+		managed.isInitializing = false;
+		managed.initializingSince = null;
+		managed.initPromise = null;
+		this.clients.delete(key);
+		void this.tombstoneStop(key, managed.client);
+	}
+
+	private releaseOrphanedStartup(key: string, managed: ManagedClient): void {
+		if (managed.refCount > 0 || managed.pendingWaiters > 0) return;
+		if (this.clients.get(key) !== managed) return;
+		this.clients.delete(key);
+		void this.tombstoneStop(key, managed.client);
+	}
+
+	private startupTimeoutMs(managed: ManagedClient): number | undefined {
+		if (managed.initializingSince === null) return undefined;
+		return Math.max(0, managed.initializingSince + this.initTimeoutMs - this.now());
+	}
+
+	private async waitForStartup(
+		key: string,
+		managed: ManagedClient,
+		request: StartupRequest,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		try {
+			await this.startups.wait(request, signal, this.startupTimeoutMs(managed));
+		} catch (error) {
+			this.startups.detach(request);
+			this.releaseOrphanedStartup(key, managed);
+			throw error;
+		}
+		this.startups.detach(request);
+		if (signal?.aborted) {
+			this.releaseOrphanedStartup(key, managed);
+			signal.throwIfAborted();
+		}
+	}
+
+	async getClient(root: string, server: ResolvedServer, signal?: AbortSignal): Promise<LspClient> {
+		const key = this.getKey(root, server);
+		for (;;) {
+			if (this.disposed) {
+				throw new Error("LspManager has been disposed");
+			}
+			signal?.throwIfAborted();
+
+			const pendingStop = this.pendingStops.get(key);
+			if (pendingStop !== undefined) {
+				await awaitWithSignal(pendingStop, signal);
+				continue;
+			}
+
+			let managed = this.clients.get(key);
+			if (managed) {
+				const t = this.now();
+				if (
+					managed.isInitializing &&
+					managed.initializingSince !== null &&
+					t - managed.initializingSince > this.initTimeoutMs
+				) {
+					this.clients.delete(key);
+					void this.tombstoneStop(key, managed.client);
+					continue;
+				}
+			}
+
+			if (managed) {
+				if (managed.initPromise !== null) {
+					const request = this.startups.begin(key, managed);
+					await this.waitForStartup(key, managed, request, signal);
+				}
+				if (this.clients.get(key) !== managed) continue;
+				if (!managed.client.isAlive()) {
+					this.recordDeadGeneration(key);
+					this.clients.delete(key);
+					void this.tombstoneStop(key, managed.client);
+					continue;
+				}
+				this.markHealthyGeneration(key);
+				managed.refCount += 1;
+				managed.lastUsedAt = this.now();
+				return managed.client;
+			}
+
+			this.evictForAdmission();
+			this.ensureRespawnAllowed(key, root, server.id);
+
+			const newManaged = this.startClient(key, root, server);
+			const request = this.startups.begin(key, newManaged);
+			await this.waitForStartup(key, newManaged, request, signal);
+			if (this.clients.get(key) !== newManaged) continue;
+			if (!newManaged.client.isAlive()) {
+				this.recordDeadGeneration(key);
+				this.clients.delete(key);
+				void this.tombstoneStop(key, newManaged.client);
+				continue;
+			}
+
+			this.markHealthyGeneration(key);
+			newManaged.refCount += 1;
+			newManaged.lastUsedAt = this.now();
+			return newManaged.client;
+		}
+	}
+
+	releaseClient(root: string, server: ClientIdentity, client?: LspClient): void {
+		const key = this.getKey(root, server);
 		const managed = this.clients.get(key);
-		if (managed && managed.refCount > 0) {
+		if (!managed) return;
+		if (client !== undefined && managed.client !== client) return;
+		if (managed.refCount > 0) {
 			managed.refCount--;
 			managed.lastUsedAt = this.now();
 		}
 	}
 
-	invalidateClient(root: string, serverId: string, client?: LspClient): void {
-		const key = this.getKey(root, serverId);
+	invalidateClient(root: string, server: ClientIdentity, client?: LspClient): void {
+		const key = this.getKey(root, server);
 		const managed = this.clients.get(key);
 		if (!managed) return;
-		if (client && managed.client !== client) return;
+		if (client !== undefined && managed.client !== client) return;
 		this.clients.delete(key);
 		void this.tombstoneStop(key, managed.client);
 	}
 
 	warmupClient(root: string, server: ResolvedServer): void {
 		if (this.disposed) return;
-		const key = this.getKey(root, server.id);
+		const key = this.getKey(root, server);
 		if (this.clients.has(key) || this.pendingStops.has(key)) return;
 
 		this.evictForAdmission();
 		try {
 			this.ensureRespawnAllowed(key, root, server.id);
-		} catch {
-			return;
+		} catch (error) {
+			if (error instanceof LspClientRespawnBudgetExceededError) return;
+			throw error;
 		}
 
-		const client = this.clientFactory(root, server);
-		const initStartedAt = this.now();
-		const initPromise = (async () => {
-			await client.start();
-			await client.initialize();
-		})();
-
-		const managed: ManagedClient = {
-			client,
-			refCount: 0,
-			pendingWaiters: 0,
-			lastUsedAt: initStartedAt,
-			initPromise,
-			isInitializing: true,
-			initializingSince: initStartedAt,
-		};
-		this.clients.set(key, managed);
-
-		initPromise.then(
-			() => {
-				managed.isInitializing = false;
-				managed.initializingSince = null;
-				managed.initPromise = null;
-				managed.lastUsedAt = this.now();
-			},
-			() => {
-				if (this.clients.get(key) === managed) {
-					this.clients.delete(key);
-				}
-				void this.tombstoneStop(key, client);
-			},
-		);
+		this.startClient(key, root, server);
 	}
 
-	isServerInitializing(root: string, serverId: string): boolean {
-		const managed = this.clients.get(this.getKey(root, serverId));
+	isServerInitializing(root: string, server: ClientIdentity): boolean {
+		const managed = this.clients.get(this.getKey(root, server));
 		return managed?.isInitializing ?? false;
 	}
 
 	getSnapshot(): ClientSnapshot[] {
 		const snapshots: ClientSnapshot[] = [];
-		for (const [key, managed] of this.clients) {
-			const [root, serverId] = key.split("::") as [string, string];
+		for (const managed of this.clients.values()) {
 			snapshots.push({
-				root,
-				serverId,
+				root: managed.root,
+				serverId: managed.serverId,
 				refCount: managed.refCount,
 				pendingWaiters: managed.pendingWaiters,
 				lastUsedAt: managed.lastUsedAt,
@@ -444,8 +391,8 @@ export class LspManager {
 		return snapshots;
 	}
 
-	hasClient(root: string, serverId: string): boolean {
-		return this.clients.has(this.getKey(root, serverId));
+	hasClient(root: string, server: ClientIdentity): boolean {
+		return this.clients.has(this.getKey(root, server));
 	}
 
 	clientCount(): number {
@@ -455,9 +402,9 @@ export class LspManager {
 	async stopAll(): Promise<void> {
 		this.disposed = true;
 
-		if (this.reaperHandle) {
-			clearInterval(this.reaperHandle);
-			this.reaperHandle = null;
+		if (this.reaperDispose) {
+			this.reaperDispose();
+			this.reaperDispose = null;
 		}
 
 		if (this.signalDisposer) {

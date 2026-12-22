@@ -12,7 +12,23 @@ export type PostEditDiagnosticsOutcome =
 			readonly kind: "not_configured";
 			readonly extension: string;
 	  }
-	| PostEditNotInstalledOutcome;
+	| PostEditNotInstalledOutcome
+	| {
+			readonly kind: "unconfirmed";
+			readonly text: string;
+			readonly totalDiagnostics: number;
+	  };
+
+export function postEditFreshnessOutcome(details: unknown, text: string): PostEditDiagnosticsOutcome {
+	if (!isRecord(details)) return text;
+	if (typeof details["unconfirmed"] !== "string") return text;
+	const totalDiagnostics = details["totalDiagnostics"];
+	return {
+		kind: "unconfirmed",
+		text,
+		totalDiagnostics: typeof totalDiagnostics === "number" && Number.isFinite(totalDiagnostics) ? totalDiagnostics : 0,
+	};
+}
 
 export type DiagnosticsRunner = (filePath: string) => Promise<PostEditDiagnosticsOutcome>;
 
@@ -23,7 +39,7 @@ export interface PostEditDiagnosticsBlock {
 
 export interface PostEditDiagnosticsObservation {
 	readonly filePath: string;
-	readonly kind: "block" | "clean" | "not_configured" | "not_installed";
+	readonly kind: "block" | "clean" | "guidance" | "not_configured" | "not_installed";
 }
 
 export interface PostEditDiagnosticsResult {
@@ -89,6 +105,9 @@ export async function collectPostEditDiagnostics(
 			case "not_configured":
 				cache.notConfiguredExtensions.add(classification.extension);
 				observations.push({ filePath: result.filePath, kind: "not_configured" });
+				break;
+			case "guidance":
+				observations.push({ filePath: result.filePath, kind: "guidance" });
 				break;
 			case "block":
 				blocks.push({ filePath: result.filePath, diagnostics: classification.diagnostics });
@@ -161,6 +180,7 @@ async function collectFileDiagnostics(
 function normalizeDiagnosticsOutcome(outcome: PostEditDiagnosticsOutcome): PostEditDiagnosticsOutcome {
 	if (typeof outcome === "string") return normalizeDiagnosticsText(outcome);
 	if (outcome.kind === "not_installed") return { ...outcome, text: normalizeDiagnosticsText(outcome.text) };
+	if (outcome.kind === "unconfirmed") return { ...outcome, text: normalizeDiagnosticsText(outcome.text) };
 	return outcome;
 }
 
@@ -184,13 +204,22 @@ function classifyDiagnostics(
 ):
 	| { readonly kind: "clean" }
 	| { readonly kind: "not_configured"; readonly extension: string }
+	| { readonly kind: "guidance" }
 	| { readonly kind: "block"; readonly diagnostics: string } {
 	if (typeof outcome !== "string") {
-		return { kind: "not_configured", extension: outcome.extension };
+		if (outcome.kind === "not_configured") {
+			return { kind: "not_configured", extension: outcome.extension };
+		}
+		if (outcome.totalDiagnostics === 0) return { kind: "guidance" };
+		return { kind: "block", diagnostics: outcome.text };
 	}
 	const diagnostics = outcome;
 	if (diagnostics.length === 0 || diagnostics === CLEAN_DIAGNOSTICS_TEXT) return { kind: "clean" };
 	return { kind: "block", diagnostics };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function extensionKey(filePath: string): string | undefined {

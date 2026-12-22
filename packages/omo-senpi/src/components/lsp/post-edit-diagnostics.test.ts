@@ -250,6 +250,37 @@ describe("omo-senpi lsp post-edit diagnostics", () => {
     // then
     expect(result).toBeUndefined()
   })
+
+  it("#given unconfirmed post-edit diagnostics are empty #when a write tool result arrives #then no diagnostics are injected", async () => {
+    // when
+    const result = await handlePostEditDiagnosticsToolResult(
+      mutationEvent("src/clean.ts"),
+      undefined,
+      async () => ({ kind: "unconfirmed", text: "No diagnostics found", totalDiagnostics: 0 }),
+    )
+
+    // then
+    expect(result).toBeUndefined()
+  })
+
+  it("#given unconfirmed post-edit diagnostics contain errors #when a write tool result arrives #then diagnostics are injected", async () => {
+    // when
+    const result = await handlePostEditDiagnosticsToolResult(
+      mutationEvent("src/broken.ts"),
+      undefined,
+      async () => ({
+        kind: "unconfirmed",
+        text: "error[typescript] (2322) at 1:13: stale error",
+        totalDiagnostics: 1,
+      }),
+    )
+
+    // then
+    expect(result?.content?.at(-1)).toEqual({
+      type: "text",
+      text: "\n\nLSP errors detected in src/broken.ts, please fix:\nerror[typescript] (2322) at 1:13: stale error",
+    })
+  })
 })
 
 function sessionContext(sessionId: string): SessionContext {

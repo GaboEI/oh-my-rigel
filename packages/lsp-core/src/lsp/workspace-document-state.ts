@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { effectiveExtension } from "./effective-extension.js";
 import { getLanguageId } from "./language-mappings.js";
 import type { Diagnostic } from "./types.js";
-import type { TimerProvider } from "./timer-provider.js";
+import { realTimerProvider, type TimerProvider } from "./timer-provider.js";
 import type { PlannedWorkspaceOperation, WorkspaceMutation, WorkspaceMutationDelta } from "./workspace-edit-types.js";
 
 const WATCHED_FILE_BATCH_SIZE = 128;
@@ -31,7 +31,7 @@ interface WatchedFileEvent {
 	readonly type: 1 | 2 | 3;
 }
 
-interface PublishedDiagnostics {
+export interface PublishedDiagnostics {
 	readonly diagnostics: readonly Diagnostic[];
 	readonly publishGeneration: number;
 	readonly documentGenerationAtArrival: number;
@@ -125,9 +125,8 @@ export class WorkspaceDocumentState {
 		options: WorkspaceDocumentStateOptions = {},
 	) {
 		this.timerProvider = options.timerProvider ?? {
-			now: options.now ?? (() => Date.now()),
-			setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-			clearTimeout: (handle) => clearTimeout(handle),
+			...realTimerProvider,
+			now: options.now ?? realTimerProvider.now,
 		};
 		this.now = () => this.timerProvider.now();
 		this.versionlessPublishQuiescenceMs =
@@ -213,6 +212,20 @@ export class WorkspaceDocumentState {
 			...(params.version === undefined ? {} : { version: params.version }),
 		};
 		this.notifyWaiters(state);
+	}
+
+	/**
+	 * Returns the last published diagnostics only when they belong to an earlier document
+	 * version/generation. A publish for a later version/generation is never returned.
+	 */
+	previousPublish(snapshot: DiagnosticSnapshot): PublishedDiagnostics | null {
+		const state = this.openByUri.get(normalizeDocumentUri(snapshot.uri));
+		const publish = state?.lastPublish;
+		if (!publish) return null;
+		if (publish.version !== undefined) {
+			return publish.version < snapshot.version ? publish : null;
+		}
+		return publish.documentGenerationAtArrival < snapshot.documentGeneration ? publish : null;
 	}
 
 	resolvePushDiagnostics(snapshot: DiagnosticSnapshot): PushDiagnosticsResolution {

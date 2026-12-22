@@ -51,6 +51,12 @@ export interface LspDiagnosticsDetails {
 	error?: string;
 	errorKind?: "freshness_timeout" | "missing_dependency" | "no_files" | "invalid_path";
 	fileFailures?: Array<{ file: string; error: string }>;
+	unconfirmed?: string;
+	unconfirmedFiles?: readonly {
+		readonly file: string;
+		readonly kind: "not_republished";
+		readonly message: string;
+	}[];
 }
 
 export interface LspGotoDefinitionDetails {

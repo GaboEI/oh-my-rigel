@@ -132,6 +132,12 @@ export type LspDiagnosticsDetails = {
 	readonly error?: string;
 	readonly errorKind?: "freshness_timeout" | "missing_dependency" | "no_files" | "invalid_path";
 	readonly fileFailures?: readonly { readonly file: string; readonly error: string }[];
+	readonly unconfirmed?: string;
+	readonly unconfirmedFiles?: readonly {
+		readonly file: string;
+		readonly kind: "not_republished";
+		readonly message: string;
+	}[];
 };
 
 export type LspGotoDefinitionDetails = {
