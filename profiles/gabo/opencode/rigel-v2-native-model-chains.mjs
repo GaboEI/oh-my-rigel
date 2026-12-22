@@ -33,6 +33,7 @@
  */
 
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
+import { isProviderAllowed } from "./rigel-v2-native-allowed-providers.mjs"
 
 export const AGENT_MODEL_CHAINS = {
   sisyphus: [
@@ -274,12 +275,15 @@ function isFailed(entry, failed) {
  * matters: a rung that lists both providers must still be selected on the
  * active provider instead of being discarded.
  */
-function findRungAvailable(entry, availableModels, sameProviderAs) {
+function findRungAvailable(entry, availableModels, sameProviderAs, allowedProviders) {
   if (!entry || typeof entry.model !== "string") return undefined
   const declared = Array.isArray(entry.providers) ? entry.providers : []
-  const providers = sameProviderAs
+  let providers = sameProviderAs
     ? declared.filter((providerID) => providerID === sameProviderAs)
     : declared
+  if (allowedProviders !== undefined) {
+    providers = providers.filter((providerID) => isProviderAllowed(providerID, allowedProviders))
+  }
   if (providers.length === 0) return undefined
   for (const providerID of providers) {
     const row = (availableModels ?? []).find((candidate) => {
@@ -357,15 +361,21 @@ export const distributeModels = createModelDistributor()
  * `distribution` + `target` enable `round_robin` spawning: the unique model
  * entries are rotated BEFORE availability selection, per target cursor.
  */
-export function resolveFallbackModel({ chain, availableModels, currentModel, failedModels, sameProviderAs, excludeModels, distribution, target } = {}) {
+export function resolveFallbackModel({ chain, availableModels, currentModel, failedModels, sameProviderAs, excludeModels, allowedProviders, distribution, target } = {}) {
   const failed = failedKeys(failedModels)
   const rawRows = Array.isArray(availableModels) ? availableModels : []
-  const rows = Array.isArray(excludeModels) && excludeModels.length > 0
+  const rowsAfterExclusions = Array.isArray(excludeModels) && excludeModels.length > 0
     ? rawRows.filter((row) => {
       const key = modelKey(row)
       return key === undefined || !isExcludedModel(key, excludeModels)
     })
     : rawRows
+  const rows = allowedProviders === undefined
+    ? rowsAfterExclusions
+    : rowsAfterExclusions.filter((row) => {
+      const parsed = parseModel(modelKey(row))
+      return Boolean(parsed?.providerID) && isProviderAllowed(parsed.providerID, allowedProviders)
+    })
   const constraint = typeof sameProviderAs === "string" && sameProviderAs ? sameProviderAs : undefined
   if (currentModel !== undefined && currentModel !== null && currentModel !== "") {
     const normalized = parseModel(currentModel)
@@ -377,7 +387,7 @@ export function resolveFallbackModel({ chain, availableModels, currentModel, fai
   const orderedChain = distribution === "round_robin" ? distributeModels(target, chain, distribution) : chain
   for (const entry of orderedChain) {
     if (isFailed(entry, failed)) continue
-    const selected = findRungAvailable(entry, rows, constraint)
+    const selected = findRungAvailable(entry, rows, constraint, allowedProviders)
     if (selected) return selected
   }
   return undefined

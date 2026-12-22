@@ -24,6 +24,7 @@ import {
   resolveCategoryFromClients,
 } from "./rigel-v2-native-categories.mjs"
 import { agentOverrideChain, agentOverrideFor, filterExcludedModelRungs, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain, resolveExplicitPinForDelegation } from "./rigel-v2-native-explicit-chain.mjs"
+import { allowedProvidersBlockedError, isModelProviderAllowed, modelIdOf, providerOfModel } from "./rigel-v2-native-allowed-providers.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { createNativeNoSisyphusGptEnforcement } from "./rigel-v2-native-no-sisyphus-gpt.mjs"
 import { isHephaestusAgentId } from "./rigel-v2-native-hephaestus.mjs"
@@ -45,7 +46,7 @@ import { createNativeWebFetchRedirectGuard, updateNativeWebFetchDefinition } fro
 import { createNativePlanFormatValidator } from "./rigel-v2-native-plan-format-validator.mjs"
 import { createNativePrometheusMdOnly } from "./rigel-v2-native-prometheus-md-only.mjs"
 import manifest from "./rigel-v2-native-agent-manifest.mjs"
-import { checkNativeHostVersion, readLiveAgentOverridesSource, readNativeBundledVersion, readNativeMaxTools, readNativeMcpBuiltinsPolicy, readNativeRepoRoot, readNativeTruncateAllToolOutputs, resolveNativeDefaultUltrawork, resolveNativeDisabledLists, resolveNativeEnabledSkills, resolveNativeGates, resolveNativeMcpEnvAllowlist, resolveNativeOpenclaw, resolveNativePreemptiveThreshold } from "./rigel-v2-native-config.mjs"
+import { checkNativeHostVersion, readLiveAgentOverridesSource, readNativeBundledVersion, readNativeMaxTools, readNativeMcpBuiltinsPolicy, readNativeRepoRoot, readNativeTruncateAllToolOutputs, resolveNativeAllowedProviders, resolveNativeDefaultUltrawork, resolveNativeDisabledLists, resolveNativeEnabledSkills, resolveNativeGates, resolveNativeMcpEnvAllowlist, resolveNativeOpenclaw, resolveNativePreemptiveThreshold } from "./rigel-v2-native-config.mjs"
 import { installGoalStatePath } from "./rigel-v2-native-goal-state.mjs"
 import { resolveProfileContext } from "./rigel-v2-native-profile.mjs"
 import { bakedTaskSystemGate, registerNativeAgents } from "./rigel-v2-native-agents.mjs"
@@ -448,12 +449,13 @@ function modelKeyString(value) {
  * Exported so the runtime tests pin the derivation without booting the setup
  * closure.
  */
-export function preSpawnModelKey(category, agent, agentOverrides, excludeModels) {
+export function preSpawnModelKey(category, agent, agentOverrides, excludeModels, allowedProviders) {
   const hasExclusions = Array.isArray(excludeModels) && excludeModels.length > 0
+  const restricted = allowedProviders !== undefined
   if (category?.model) {
     const key = modelKeyString(category.model)
-    if (!hasExclusions || !isExcludedModel(modelSelector(key), excludeModels)) return key
-    const fallback = filterExcludedModelRungs(category.fallbackChain, excludeModels)
+    if ((!hasExclusions || !isExcludedModel(modelSelector(key), excludeModels)) && isModelProviderAllowed(category.model, allowedProviders)) return key
+    const fallback = filterExcludedModelRungs(category.fallbackChain, excludeModels, allowedProviders)
     const first = Array.isArray(fallback) ? fallback[0] : undefined
     if (first) {
       return Array.isArray(first.providers) && first.providers.length > 0
@@ -463,8 +465,8 @@ export function preSpawnModelKey(category, agent, agentOverrides, excludeModels)
   }
   const override = agentOverrideFor(agentOverrides, agent?.id ?? agent?.name)
   if (typeof override?.model === "string" && override.model) {
-    if (!hasExclusions) return modelKeyString(override.model)
-    const chain = agentOverrideChain(override, excludeModels)
+    if (!hasExclusions && !restricted) return modelKeyString(override.model)
+    const chain = agentOverrideChain(override, excludeModels, allowedProviders)
     const head = chain[0]
     if (!head) return ""
     return Array.isArray(head.providers) && head.providers.length > 0
@@ -752,6 +754,24 @@ export default {
       ? "round_robin"
       : "sequential"
     const agentOverrides = resolveAuthoritativeAgentOverrides({ live: liveOverridesSource })
+    // `task.allowedProviders`: user-only allow-list for delegated children.
+    // Unset keeps the historical behavior; empty/malformed/unreadable fails
+    // closed (no delegation) with a diagnostic. Resolved once at setup beside
+    // the live model source so every delegation surface reads one value.
+    let allowedProvidersResolution
+    try {
+      allowedProvidersResolution = resolveNativeAllowedProviders({ home: process.env.HOME, env: process.env, profileContext })
+    } catch (error) {
+      allowedProvidersResolution = {
+        state: "error",
+        allowedProviders: [],
+        diagnostics: [`Native V2 allowed providers: could not read task.allowedProviders (${error instanceof Error ? error.message : String(error)}); no delegated task may start (fail-closed)`],
+      }
+    }
+    for (const diagnostic of allowedProvidersResolution.diagnostics) {
+      console.error(`[oh-my-rigel] ${diagnostic}`)
+    }
+    const allowedProviders = allowedProvidersResolution.allowedProviders
     // Category JSON routing: the live `~/.omo/omo.jsonc` is the SINGLE runtime
     // truth for categories. When it is loaded its `categories` block is
     // authoritative; a host-provided `context.config.categories` block is only a
@@ -1138,6 +1158,7 @@ export default {
           excludeModels,
           defaultRoute: category?.model ?? override?.model,
           agent,
+          allowedProviders,
           ...(isCategoryTarget ? { builtin: false } : {}),
         })
         if (pin.kind === "error") {
@@ -1148,15 +1169,26 @@ export default {
         return pin.model
       }
       if (category?.model) {
-        if (!isModelExcluded(category.model, excludeModels)) return category.model
+        if (isModelProviderAllowed(category.model, allowedProviders) && !isModelExcluded(category.model, excludeModels)) return category.model
         const availableModels = await readAvailableModels()
         const chain = Array.isArray(category.fallbackChain) && category.fallbackChain.length > 0
           ? category.fallbackChain
           : (categoryChain(category.name) ?? [])
-        const next = resolveFallbackModel({ chain, availableModels, excludeModels, distribution, target })
+        const next = resolveFallbackModel({ chain, availableModels, excludeModels, allowedProviders, distribution, target })
         if (next) return next
       }
-      return resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels, { distribution, target })
+      const resolved = await resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels, { distribution, target, allowedProviders })
+      if (allowedProviders !== undefined) {
+        if (!resolved) {
+          const provider = providerOfModel(category?.model)
+          const model = modelIdOf(category?.model)
+          throw allowedProvidersBlockedError({ ...(provider && model ? { provider, model } : {}), allowedProviders })
+        }
+        if (!isModelProviderAllowed(resolved, allowedProviders)) {
+          throw allowedProvidersBlockedError({ provider: resolved.providerID, model: resolved.id, allowedProviders })
+        }
+      }
+      return resolved
     }
     // Upstream 5a9bb74a4: the EFFECTIVE chain for a session. An explicit user
     // model (category or agent) yields ONLY the user's `fallback_models` (empty
@@ -1168,6 +1200,7 @@ export default {
       userCategories,
       agentOverrides,
       excludeModels,
+      allowedProviders,
     })
     const resolveNativeModel = async ({ sessionID, agent, model, sameProviderAs }) => {
       if (!sessionID || typeof model !== "string" || !model.trim()) return undefined
@@ -1184,6 +1217,7 @@ export default {
       // A reactive failure already selected the next step; honour it directly
       // so the rewrite does not depend on the model V2 happens to resend, even
       // when that step consumed the final configured rung.
+      if (state.nextModel && !isModelProviderAllowed(state.nextModel, allowedProviders)) state.nextModel = undefined
       if (state.nextModel?.id && !state.failedModels.has(state.nextModel.id) && !isModelExcluded(state.nextModel, excludeModels)) {
         const next = state.nextModel
         state.nextModel = undefined
@@ -1196,7 +1230,7 @@ export default {
       if (state.attempts >= chain.length) return undefined
       const availableModels = await readAvailableModels()
       if (!availableModels) return undefined
-      const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs, excludeModels })
+      const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs, excludeModels, allowedProviders })
       if (resolved?.id && resolved.id !== model) {
         console.error(`[oh-my-rigel] Native V2 model fallback: session=${sessionID}; agent=${agent ?? "unknown"}; from=${model}; to=${resolved.id}; attempts=${state.attempts}/${chain.length}`)
       }
@@ -1278,7 +1312,7 @@ export default {
         // rung on another provider is a real fallback here, not a misroute.
         // `sameProviderAs` is deliberately omitted for this path.
         const next = availableModels
-          ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels, excludeModels })
+          ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels, excludeModels, allowedProviders })
           : undefined
         console.error(`[oh-my-rigel] Native V2 reactive model fallback: session=${sessionID}; failed=${state.model ?? "unknown"}; attempts=${nextAttempt}/${chain.length}; next=${next?.id ?? "none"}`)
         // V2 ignores the `http.request` `body.model` rewrite (proven live), so the
@@ -1343,7 +1377,7 @@ export default {
       if (!Array.isArray(chain) || chain.length === 0) return
       const state = sessionFallback.get(sessionID) ?? { chain, failedModels: new Set(), attempts: 0 }
       state.chain = chain
-      if (typeof model?.id === "string" && model.id && !isModelExcluded(model, excludeModels)) state.model = model.id
+      if (typeof model?.id === "string" && model.id && !isModelExcluded(model, excludeModels) && isModelProviderAllowed(model, allowedProviders)) state.model = model.id
       if (typeof agent === "string" && agent) state.agent = agent
       if (typeof model?.providerID === "string" && model.providerID) state.providerID = model.providerID
       sessionFallback.set(sessionID, state)
@@ -1700,11 +1734,15 @@ export default {
         const clients = [context, context.client].filter(Boolean)
         let startModel = descriptor.modelRef
         let startCategory = descriptor.category
-        const missingRestoredModel = (startModel === undefined || startModel === null || startModel === "")
+        const missingStartModel = startModel === undefined || startModel === null || startModel === ""
+        const startModelBlocked = !missingStartModel
+          && (isModelExcluded(startModel, excludeModels) || !isModelProviderAllowed(startModel, allowedProviders))
+        const missingRestoredModel = missingStartModel
           && typeof descriptor.modelKey === "string"
           && descriptor.modelKey.length > 0
-          && isExcludedModel(descriptor.modelKey, excludeModels)
-        if ((startModel !== undefined && startModel !== null && startModel !== "" && isModelExcluded(startModel, excludeModels)) || missingRestoredModel) {
+          && (isExcludedModel(descriptor.modelKey, excludeModels) || !isModelProviderAllowed(descriptor.modelKey, allowedProviders))
+        const mustResolveRestrictedMissing = missingStartModel && allowedProviders !== undefined
+        if (startModelBlocked || missingRestoredModel || mustResolveRestrictedMissing) {
           if (descriptor.route === "category" && typeof descriptor.category?.name === "string") {
             startCategory = await resolveCategoryForChild(clients, descriptor.category.name)
             startModel = await resolveDelegationModel(startCategory, descriptor.agent)
@@ -2359,7 +2397,7 @@ export default {
             category,
             subagentType: input.subagent_type,
             model: await resolveDelegationModel(category, agent),
-            modelKey: preSpawnModelKey(category, agent, agentOverrides, excludeModels),
+            modelKey: preSpawnModelKey(category, agent, agentOverrides, excludeModels, allowedProviders),
             prompt: effectivePrompt,
             loadSkills: requestedSkills,
           })
@@ -2834,6 +2872,7 @@ export default {
       teamScopeRegistry,
       teamStartMemberSession,
       teamTerminateMemberSession,
+      allowedProviders,
     })
     goalController = conditionalTools.goalController
     let goalCommandRegistration

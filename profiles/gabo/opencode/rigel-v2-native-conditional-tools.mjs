@@ -90,6 +90,7 @@ export function buildConditionalToolDefinitions({
   teamProjectKey,
   teamStartMemberSession,
   teamTerminateMemberSession,
+  allowedProviders,
   syncTodos,
   teamMode,
   getSessionID,
@@ -146,7 +147,7 @@ export function buildConditionalToolDefinitions({
 
   if (gates.team_mode === true) {
     if (teamStorage) {
-      const tools = createTeamTools({ storage: teamStorage, getSessionID, resolveScopeForSession: teamResolveScope, worktreeManager: teamWorktrees, worktreeReconciler: teamWorktreeReconciler, projectKey: teamProjectKey, startMemberSession: teamStartMemberSession, terminateMemberSession: teamTerminateMemberSession, teamMode })
+      const tools = createTeamTools({ storage: teamStorage, getSessionID, resolveScopeForSession: teamResolveScope, worktreeManager: teamWorktrees, worktreeReconciler: teamWorktreeReconciler, projectKey: teamProjectKey, startMemberSession: teamStartMemberSession, terminateMemberSession: teamTerminateMemberSession, teamMode, allowedProviders })
       for (const name of TEAM_TOOL_NAMES) {
         definitions[name] = tools[name]
         names.push(name)
@@ -206,6 +207,7 @@ export async function registerConditionalNativeTools({
   teamStartMemberSession,
   teamTerminateMemberSession,
   teamScopeRegistry,
+  allowedProviders,
   teamMode,
   existingToolNames = [],
   onRegistered,
@@ -316,6 +318,7 @@ export async function registerConditionalNativeTools({
     teamProjectKey,
     teamStartMemberSession,
     teamTerminateMemberSession,
+    allowedProviders,
     teamMode: resolvedTeamMode,
     goalController,
     syncTodos,

@@ -24,23 +24,30 @@
 
 import { AGENT_MODEL_CHAINS, categoryChain, isModelAvailable, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
+import { allowedProvidersBlockedError, isProviderAllowed } from "./rigel-v2-native-allowed-providers.mjs"
 import { normalizeUserChain, normalizeUserChainEntry } from "./rigel-v2-native-categories.mjs"
 
-/** Drop excluded rungs from a normalized `{ providers, model, variant }` chain. */
-export function filterExcludedModelRungs(chain, excludeModels) {
-  if (!Array.isArray(chain) || !Array.isArray(excludeModels) || excludeModels.length === 0) return chain
+/** Drop excluded rungs and providers outside an allow-list from a normalized chain. */
+export function filterExcludedModelRungs(chain, excludeModels, allowedProviders) {
+  if (!Array.isArray(chain)) return chain
+  const hasExclusions = Array.isArray(excludeModels) && excludeModels.length > 0
+  const hasAllowed = allowedProviders !== undefined
+  if (!hasExclusions && !hasAllowed) return chain
   const result = []
   for (const rung of chain) {
     if (!rung || typeof rung.model !== "string") {
-      result.push(rung)
+      if (!hasAllowed) result.push(rung)
       continue
     }
     const providers = Array.isArray(rung.providers) ? rung.providers : []
     if (providers.length === 0) {
+      if (hasAllowed) continue
       if (!isExcludedModel(rung.model, excludeModels)) result.push(rung)
       continue
     }
-    const allowed = providers.filter((providerID) => !isExcludedModel(`${providerID}/${rung.model}`, excludeModels))
+    let allowed = providers
+    if (hasExclusions) allowed = allowed.filter((providerID) => !isExcludedModel(`${providerID}/${rung.model}`, excludeModels))
+    if (hasAllowed) allowed = allowed.filter((providerID) => isProviderAllowed(providerID, allowedProviders))
     if (allowed.length === 0) continue
     result.push(allowed.length === providers.length ? rung : { ...rung, providers: allowed })
   }
@@ -135,13 +142,13 @@ export function categoryFallbackChain(userCategories, name) {
  * any) decides. Always returns an array; an agent with no usable JSON chain
  * returns `[]` (inherit the OpenCode global), never the built-in chain.
  */
-export function resolveEffectiveChain({ descriptor, agent, userCategories, agentOverrides, excludeModels } = {}) {
+export function resolveEffectiveChain({ descriptor, agent, userCategories, agentOverrides, excludeModels, allowedProviders } = {}) {
   if (descriptor && typeof descriptor === "object" && typeof descriptor.name === "string") {
     const name = descriptor.name
     const explicit = typeof descriptor.explicit === "boolean" ? descriptor.explicit : categoryIsExplicit(userCategories, name)
     const configured = Array.isArray(descriptor.chain) ? descriptor.chain : categoryFallbackChain(userCategories, name)
-    if (configured) return filterExcludedModelRungs(configured, excludeModels)
-    return explicit ? [] : filterExcludedModelRungs(categoryChain(name), excludeModels)
+    if (configured) return filterExcludedModelRungs(configured, excludeModels, allowedProviders)
+    return explicit ? [] : filterExcludedModelRungs(categoryChain(name), excludeModels, allowedProviders)
   }
   // JSON-only: the effective agent chain is exactly what the user wrote. No
   // entry, or an entry without a model/fallback_models, yields `[]` so the
@@ -149,7 +156,7 @@ export function resolveEffectiveChain({ descriptor, agent, userCategories, agent
   const override = agentOverrideFor(agentOverrides, agent)
   if (override) {
     const configured = normalizeUserChain(override.fallback_models)
-    if (configured) return filterExcludedModelRungs(configured, excludeModels)
+    if (configured) return filterExcludedModelRungs(configured, excludeModels, allowedProviders)
   }
   return []
 }
@@ -185,7 +192,7 @@ function declaredRung(value) {
  * `fallback_models`); such an entry inherits the OpenCode global. Pure; it never
  * consults the manifest or the built-in canonical chain.
  */
-export function agentOverrideChain(override, excludeModels) {
+export function agentOverrideChain(override, excludeModels, allowedProviders) {
   const entry = override && typeof override === "object" && !Array.isArray(override) ? override : undefined
   if (!entry) return []
   const variant = typeof entry.variant === "string" && entry.variant ? entry.variant : undefined
@@ -210,7 +217,7 @@ export function agentOverrideChain(override, excludeModels) {
       if (rung) chain.push(rung)
     }
   }
-  return filterExcludedModelRungs(chain, excludeModels)
+  return filterExcludedModelRungs(chain, excludeModels, allowedProviders)
 }
 
 /**
@@ -230,8 +237,17 @@ export function agentOverrideChain(override, excludeModels) {
  * rule.
  */
 export function resolveAgentDelegationModel(override, availableModels, excludeModels, options = {}) {
-  const chain = agentOverrideChain(override, excludeModels)
-  if (chain.length === 0) return undefined
+  const allowedProviders = options.allowedProviders
+  const chain = agentOverrideChain(override, excludeModels, allowedProviders)
+  if (chain.length === 0) {
+    if (allowedProviders !== undefined) {
+      const declared = agentOverrideChain(override, excludeModels)
+      const first = declared[0]
+      const provider = Array.isArray(first?.providers) ? first.providers[0] : undefined
+      throw allowedProvidersBlockedError({ ...(first ? { provider, model: first.model } : {}), allowedProviders })
+    }
+    return undefined
+  }
   const head = chain[0]
   const headRef = {
     ...(Array.isArray(head.providers) && head.providers.length > 0 ? { providerID: head.providers[0] } : {}),
@@ -243,6 +259,7 @@ export function resolveAgentDelegationModel(override, availableModels, excludeMo
     chain,
     availableModels,
     excludeModels,
+    allowedProviders,
     distribution: options.distribution,
     target: options.target,
   }) ?? headRef
@@ -308,7 +325,7 @@ function pinDisplay(pin) {
  * a built-in agent carrying a call-site pin is `agent_with_model`. Custom agents
  * are allowed a call-site pin. Never falls through silently to the next model.
  */
-export function resolveExplicitPinForDelegation({ pin, availableModels, excludeModels, defaultRoute, agent, builtin } = {}) {
+export function resolveExplicitPinForDelegation({ pin, availableModels, excludeModels, defaultRoute, agent, builtin, allowedProviders } = {}) {
   const display = pinDisplay(pin)
   if (display === "") {
     return {
@@ -335,6 +352,10 @@ export function resolveExplicitPinForDelegation({ pin, availableModels, excludeM
     }
   }
   const selector = `${parsed.providerID}/${parsed.id}`
+  if (allowedProviders !== undefined && !isProviderAllowed(parsed.providerID, allowedProviders)) {
+    const error = allowedProvidersBlockedError({ provider: parsed.providerID, model: parsed.id, allowedProviders })
+    return { kind: "error", code: error.code, message: error.message }
+  }
   if (Array.isArray(excludeModels) && excludeModels.length > 0 && isExcludedModel(selector, excludeModels)) {
     return {
       kind: "error",

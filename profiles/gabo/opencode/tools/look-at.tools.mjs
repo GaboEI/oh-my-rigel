@@ -404,7 +404,9 @@ export function extractChildFailure(messages) {
  * `resolveModel` (optional) resolves the child's start model the same way the
  * delegation path does; V1 resolved a vision-capable model for this child, so
  * omitting it left the child inheriting an unrelated global (the `model=NULL`
- * symptom). Resolution failure degrades to the inherited global, never blocks.
+ * symptom). An ordinary resolution failure degrades to the inherited global;
+ * a fail-closed `model_unavailable` refusal (`task.allowedProviders`, #16 pin)
+ * blocks the child before session.create.
  */
 export async function runLookAtSession({ clients, location, goal, files, textParts, parentSessionID, resolveModel }) {
   let resolvedModel
@@ -412,6 +414,10 @@ export async function runLookAtSession({ clients, location, goal, files, textPar
     try {
       resolvedModel = await resolveModel()
     } catch (error) {
+      // A fail-closed model-scope refusal (`task.allowedProviders`, #16 pin)
+      // must block the child BEFORE session.create instead of degrading to the
+      // inherited global.
+      if (error instanceof Error && Reflect.get(error, "code") === "model_unavailable") throw error
       console.error(`[oh-my-rigel] Native V2 look_at child model resolution failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }

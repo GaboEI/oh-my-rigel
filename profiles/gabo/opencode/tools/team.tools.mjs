@@ -2,6 +2,7 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { DEFAULT_PROJECT_KEY, teamRecordKey, teamRecordsPrefix } from "../rigel-v2-team-project-scope.mjs"
 import { isBuiltinDelegationAgent, resolveExplicitPinForDelegation } from "../rigel-v2-native-explicit-chain.mjs"
+import { blockedModelErrorIfDisallowed } from "../rigel-v2-native-allowed-providers.mjs"
 
 const TEAM_TOOL_DESCRIPTIONS = Object.freeze({
   // The tool description is the only text the model is guaranteed to see, so the
@@ -216,7 +217,7 @@ function normalizeMembers(input, maxMembers) {
  * an under-specified create leaves nothing behind and never spawns a stray
  * session. Members that adopt an existing `sessionID` are skipped.
  */
-function assertSpawnableMembers(members) {
+function assertSpawnableMembers(members, allowedProviders) {
   for (const member of members) {
     if (member.sessionID) continue
     const hasAgent = typeof member.agent === "string" && member.agent.length > 0
@@ -232,10 +233,15 @@ function assertSpawnableMembers(members) {
     }
     // Preflight before the transactional wrapper: a built-in agent with a
     // call-site model pin is rejected with its typed code intact and no session
-    // is spawned, so no rollback can strip the code from the error.
+    // is spawned, so no rollback can strip the code from the error. A custom
+    // member pin on a provider outside `task.allowedProviders` is likewise
+    // rejected here before any side effect.
     if (member.model && isBuiltinDelegationAgent(member.agent)) {
-      const result = resolveExplicitPinForDelegation({ pin: member.model, agent: member.agent, builtin: true })
+      const result = resolveExplicitPinForDelegation({ pin: member.model, agent: member.agent, builtin: true, allowedProviders })
       if (result.kind === "error") throw Object.assign(new Error(result.message), { code: result.code })
+    } else if (member.model && allowedProviders !== undefined) {
+      const blocked = blockedModelErrorIfDisallowed(member.model, allowedProviders)
+      if (blocked) throw blocked
     }
   }
 }
@@ -266,6 +272,7 @@ export function createTeamTools({
   // degrades to record-only binding, which is what the pre-spawn behavior was.
   startMemberSession,
   terminateMemberSession,
+  allowedProviders,
   log = (line) => console.error(line),
   teamMode,
 } = {}) {
@@ -457,7 +464,7 @@ export function createTeamTools({
     const spawning = typeof startMemberSession === "function"
     // Fail before any side effect. Without a spawn seam this is record-only
     // binding, so members may legitimately carry nothing but a name.
-    if (spawning) assertSpawnableMembers(declared)
+    if (spawning) assertSpawnableMembers(declared, allowedProviders)
 
     const leadSessionID = sidFor(toolContext)
     if (scope.worktreeReconciler) {
@@ -739,7 +746,7 @@ export function createTeamTools({
       assertTeamCreateInput(input)
       const name = teamName(input)
       const declared = normalizeMembers(input, maxMembers)
-      if (typeof startMemberSession === "function") assertSpawnableMembers(declared)
+      if (typeof startMemberSession === "function") assertSpawnableMembers(declared, allowedProviders)
       const scope = await scopeFor(toolContext)
       if (await storage.get(keyFor(scope, name))) throw new Error(`Team "${name}" already exists`)
       scope.worktreeReconciler?.beginCreate(name)

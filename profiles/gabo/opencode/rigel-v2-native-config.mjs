@@ -32,6 +32,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { quarantineNativeGates } from "./rigel-v2-native-goal-quarantine.mjs"
+import { ALLOWED_PROVIDERS_PATH, normalizeAllowedProviders } from "./rigel-v2-native-allowed-providers.mjs"
 import { projectOpenclawEndpointIdentities } from "./rigel-v2-native-openclaw-identity.mjs"
 import { normalizeOpenclawConfig } from "./rigel-v2-native-openclaw-core.mjs"
 import { resolveManifestProfileName, resolveProfileContext, resolveProfileName } from "./rigel-v2-native-profile.mjs"
@@ -1766,6 +1767,90 @@ export function readLiveAgentOverridesSource(options = {}) {
     models_distribution: view?.models_distribution === "round_robin" ? "round_robin" : "sequential",
   }
   return { ...source, exclude_models: view?.exclude_models ?? [] }
+}
+
+/**
+ * Read the LIVE user-only `task.allowedProviders` allow-list.
+ *
+ * Authority is the user file (`~/.omo/omo.jsonc`) alone: the layer walk is
+ * anchored at HOME, so a project layer can never widen or redefine the list.
+ * `task` stays out of the plugin projection (`NON_PLUGIN_FIELDS` unchanged);
+ * this reader extracts only the allow-list from the user file.
+ *
+ *   - `{ state: "unset" }`       no file/key: no restriction (historical behavior)
+ *   - `{ state: "restricted", providers }` declared valid string list; `[]` is
+ *     a restrictive empty list that allows nothing
+ *   - `{ state: "error", reason }` unreadable file or malformed value: fail closed
+ */
+export function readLiveAllowedProvidersSource(options = {}) {
+  const env = options.env ?? process.env
+  const home = resolve(options.home ?? env.HOME ?? env.USERPROFILE ?? process.cwd())
+  const fileSystem = options.fileSystem ?? DEFAULT_READ_FILE_SYSTEM
+  const effectiveEnv = { ...env, HOME: home }
+  const userPath = detectUserConfigPath(effectiveEnv, fileSystem)
+  if (!fileSystem.existsSync(userPath)) return { state: "unset", path: userPath }
+  const collected = collectLiveConfigLayers({
+    directory: home,
+    env: effectiveEnv,
+    fileSystem,
+    manifest: options.manifest,
+    profileContext: options.profileContext,
+  })
+  const profileField = { profileResolution: collected.profileResolution }
+  if (collected.loadFailures.length > 0) {
+    const failure = collected.loadFailures[0]
+    return {
+      state: "error",
+      path: failure.path ?? userPath,
+      reason: failure.reason ?? "read failed",
+      providers: [],
+      at: ALLOWED_PROVIDERS_PATH,
+      ...profileField,
+    }
+  }
+  const merged = collected.layers.reduce((accumulator, layer) => mergeRecords(accumulator, layer.config), {})
+  const resolved = resolveOmoConfigView(merged, "opencode", collected.profileName)
+  if (!Object.prototype.hasOwnProperty.call(resolved, "task") || resolved.task === undefined) {
+    return { state: "unset", path: userPath, ...profileField }
+  }
+  if (!isPlainRecord(resolved.task)) {
+    return { state: "error", path: userPath, reason: "task is not an object", providers: [], at: ALLOWED_PROVIDERS_PATH, ...profileField }
+  }
+  if (!Object.prototype.hasOwnProperty.call(resolved.task, "allowedProviders")) {
+    return { state: "unset", path: userPath, ...profileField }
+  }
+  const normalized = normalizeAllowedProviders(resolved.task.allowedProviders)
+  if (!normalized.ok) {
+    return { state: "error", path: userPath, reason: normalized.reason, providers: [], at: ALLOWED_PROVIDERS_PATH, ...profileField }
+  }
+  return { state: "restricted", path: userPath, providers: normalized.providers, ...profileField }
+}
+
+/**
+ * Resolve the allow-list the runtime enforces: `undefined` when unset, the
+ * normalized array when restricted, and `[]` (no delegation) on any error.
+ */
+export function resolveNativeAllowedProviders(options = {}) {
+  let live
+  try {
+    live = readLiveAllowedProvidersSource(options)
+  } catch (error) {
+    live = { state: "error", reason: readFailureReason(error), at: ALLOWED_PROVIDERS_PATH }
+  }
+  const diagnostics = []
+  const profileField = profileResolutionField(live.profileResolution)
+  if (live.state === "unset") {
+    return { state: "unset", allowedProviders: undefined, diagnostics, ...profileField }
+  }
+  if (live.state === "error") {
+    const where = typeof live.path === "string" ? `${live.path}: ` : ""
+    diagnostics.push(`Native V2 allowed providers: ${where}could not confirm ${ALLOWED_PROVIDERS_PATH} (${live.reason ?? "unknown"}); no delegated task may start (fail-closed)`)
+    return { state: "error", allowedProviders: [], diagnostics, ...profileField }
+  }
+  if (live.providers.length === 0) {
+    diagnostics.push(`Native V2 allowed providers: ${ALLOWED_PROVIDERS_PATH} is empty; no delegated task may start (fail-closed)`)
+  }
+  return { state: "restricted", allowedProviders: [...live.providers], diagnostics, ...profileField }
 }
 
 /**
