@@ -73,6 +73,14 @@ import { createSessionStateRegistry } from "./rigel-v2-native-session-state.mjs"
 import { createKeywordState } from "./rigel-v2-keyword-state.mjs"
 import { createBackgroundManager } from "./rigel-v2-background-manager.mjs"
 import { getStoppedSessionErrorInfo } from "./rigel-v2-background-stopped.mjs"
+import {
+  QUOTA_CONTINUE_TEXT,
+  createQuotaContinueController,
+  extractFailureError,
+  extractFailureModel,
+  quotaStopNoticeText,
+  shouldQuotaContinue,
+} from "./rigel-v2-quota-continue.mjs"
 import { createRestoredChildProbe } from "./rigel-v2-native-background-probe.mjs"
 import { writeStopMarker } from "./rigel-v2-background-marker.mjs"
 import { createFileBackgroundState, createStorageBackgroundState } from "./rigel-v2-background-state.mjs"
@@ -1052,6 +1060,8 @@ export default {
     // child never poisons its parent's chain, and bounded by the chain length.
     const categoryChildSessions = new Map()
     const sessionFallback = new Map()
+    // N56: quota continue loop state, independent of sessionFallback/chain size.
+    const quotaContinue = createQuotaContinueController()
     let inventoryFailureLogged = false
     const readAvailableModels = async () => {
       try {
@@ -1171,10 +1181,9 @@ export default {
       // (which has no request ref of its own) can stay on it too.
       if (typeof sameProviderAs === "string" && sameProviderAs) state.providerID = sameProviderAs
       sessionFallback.set(sessionID, state)
-      // Bounded attempts: once the chain is exhausted, stop rewriting.
-      if (state.attempts >= chain.length) return undefined
       // A reactive failure already selected the next step; honour it directly
-      // so the rewrite does not depend on the model V2 happens to resend.
+      // so the rewrite does not depend on the model V2 happens to resend, even
+      // when that step consumed the final configured rung.
       if (state.nextModel?.id && !state.failedModels.has(state.nextModel.id) && !isModelExcluded(state.nextModel, excludeModels)) {
         const next = state.nextModel
         state.nextModel = undefined
@@ -1183,6 +1192,8 @@ export default {
         }
         return next
       }
+      // Bounded attempts: once the chain is exhausted, stop rewriting.
+      if (state.attempts >= chain.length) return undefined
       const availableModels = await readAvailableModels()
       if (!availableModels) return undefined
       const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs, excludeModels })
@@ -1191,60 +1202,135 @@ export default {
       }
       return resolved
     }
-    const applyReactiveFallback = async (sessionID) => {
+    const readStoppedError = async (sessionID) => {
+      if (typeof context?.session?.context !== "function") return undefined
+      const raw = await context.session.context({ sessionID })
+      const messages = Array.isArray(raw) ? raw : (Array.isArray(raw?.data) ? raw.data : [])
+      return getStoppedSessionErrorInfo(messages)
+    }
+    const stopQuotaContinuing = async (sessionID, reason, attempt) => {
+      if (!quotaContinue.markStopped(sessionID, reason)) return
+      quotaContinue.logDecision({ sessionID, attempt, outcome: "stopped", reason })
+      if (typeof context?.session?.synthetic !== "function") return
+      try {
+        await context.session.synthetic({ sessionID, text: quotaStopNoticeText(reason, attempt) })
+      } catch (error) {
+        console.error(`[oh-my-rigel] Native V2 quota continue notice failed: session=${sessionID}; ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const applyReactiveFallback = async (sessionID, event) => {
       const state = sessionFallback.get(sessionID)
       if (!state) return { kind: "declined" }
-      const chain = Array.isArray(state.chain) ? state.chain : []
-      if (state.attempts >= chain.length) return { kind: "exhausted" }
-      if (typeof state.model === "string" && state.model) state.failedModels.add(state.model)
-      state.attempts += 1
-      // A user `fallback_models` chain does NOT include the running model, so the
-      // first failure must be allowed to walk rung 0 (V1 walks
-      // `configuredFallbackChain` from index 0). Built-in chains include the
-      // primary as rung 0, which the resolver skips as a no-op, so allowing the
-      // full chain length changes nothing there.
-      if (state.attempts > chain.length) {
-        console.error(`[oh-my-rigel] Native V2 model fallback exhausted: session=${sessionID}; attempts=${state.attempts}/${chain.length}; last=${state.model ?? "unknown"}`)
-        return { kind: "exhausted" }
-      }
-      const availableModels = await readAvailableModels()
-      // Reactive resolution walks the FULL chain and may change provider: unlike
-      // `http.request` (post-selection, same-provider guard only), `switchModel`
-      // is a pre-selection boundary that accepts a `providerID`, so picking a
-      // rung on another provider is a real fallback here, not a misroute.
-      // `sameProviderAs` is deliberately omitted for this path.
-      const next = availableModels
-        ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels: state.failedModels, excludeModels })
-        : undefined
-      state.nextModel = next
-      console.error(`[oh-my-rigel] Native V2 reactive model fallback: session=${sessionID}; failed=${state.model ?? "unknown"}; attempts=${state.attempts}/${chain.length}; next=${next?.id ?? "none"}`)
-      // V2 ignores the `http.request` `body.model` rewrite (proven live), so the
-      // resolved rung only takes effect through the pre-selection model boundary.
-      // Switch the session model to the resolved rung, carrying its own
-      // providerID so a cross-provider fallback is honoured; the next request
-      // then runs the fallback. Guarded so an absent API or a provider
-      // rejection never tears down the event subscription.
-      if (next?.id && typeof context?.session?.switchModel === "function") {
+      const eventError = extractFailureError(event)
+      let failureError = eventError
+      if (!failureError) {
         try {
-          await context.session.switchModel({
-            sessionID,
-            model: {
-              ...(next.providerID ? { providerID: next.providerID } : {}),
-              id: next.id,
-            },
-          })
-          // Advance the tracked model to the rung we just switched to. Without
-          // this the next failure would re-add the stale model and resolve the
-          // same rung again, so the walk would stall instead of advancing.
-          // The new model is NOT marked failed here: it becomes the running
-          // model, and the next failure marks it before the following walk.
-          state.model = next.id
-          if (typeof next.providerID === "string" && next.providerID) state.providerID = next.providerID
+          failureError = await readStoppedError(sessionID)
         } catch (error) {
-          console.error(`[oh-my-rigel] Native V2 switchModel failed: session=${sessionID}; model=${next.id}; ${error instanceof Error ? error.message : String(error)}`)
+          console.error(`[oh-my-rigel] Native V2 quota failure read failed: session=${sessionID}; ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-      return next?.id ? { kind: "claimed", nextModel: next.id } : { kind: "exhausted" }
+      // N56: quota errors (including permanent quota and missing models), and
+      // unclassifiable failures preserving the prior reactive criterion, get a
+      // literal `continue` on the switched model. Explicit non-quota
+      // classifications keep switching without continuation.
+      const continueEligible = shouldQuotaContinue(failureError)
+      const failureModel = extractFailureModel(event) ?? state.model
+      // The event's own error keys the dedupe generation; a transcript read only
+      // classifies an event that carried no error and reuses the last generation
+      // for its complementary host event.
+      const admission = quotaContinue.beginFailure(sessionID, { error: eventError, eventType: event?.type, model: failureModel })
+      if (admission.status !== "accepted") {
+        return {
+          kind: "claimed",
+          duplicate: admission.status === "duplicate",
+          inFlight: admission.status === "in_flight",
+        }
+      }
+      try {
+        const chain = Array.isArray(state.chain) ? state.chain : []
+        if (continueEligible && quotaContinue.limitReached(sessionID)) {
+          const attempt = quotaContinue.continueCount(sessionID)
+          await stopQuotaContinuing(sessionID, "limit", attempt)
+          return { kind: "limit_reached", attempt, reason: "limit" }
+        }
+        if (state.attempts >= chain.length) {
+          const attempt = quotaContinue.continueCount(sessionID)
+          if (continueEligible) await stopQuotaContinuing(sessionID, "models_exhausted", attempt)
+          console.error(`[oh-my-rigel] Native V2 model fallback exhausted: session=${sessionID}; attempts=${state.attempts}/${chain.length}; last=${state.model ?? "unknown"}`)
+          return { kind: "exhausted", reason: "models_exhausted" }
+        }
+        // Resolve against a temporary failed-model set and commit attempts/models
+        // only after `switchModel` confirms: a failed or absent switch must not
+        // consume a chain rung while no continuation was sent.
+        const failedModels = new Set(state.failedModels)
+        if (typeof state.model === "string" && state.model) failedModels.add(state.model)
+        const nextAttempt = state.attempts + 1
+        // A user `fallback_models` chain does NOT include the running model, so the
+        // first failure must be allowed to walk rung 0 (V1 walks
+        // `configuredFallbackChain` from index 0). Built-in chains include the
+        // primary as rung 0, which the resolver skips as a no-op, so allowing the
+        // full chain length changes nothing there.
+        const availableModels = await readAvailableModels()
+        // Reactive resolution walks the FULL chain and may change provider: unlike
+        // `http.request` (post-selection, same-provider guard only), `switchModel`
+        // is a pre-selection boundary that accepts a `providerID`, so picking a
+        // rung on another provider is a real fallback here, not a misroute.
+        // `sameProviderAs` is deliberately omitted for this path.
+        const next = availableModels
+          ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels, excludeModels })
+          : undefined
+        console.error(`[oh-my-rigel] Native V2 reactive model fallback: session=${sessionID}; failed=${state.model ?? "unknown"}; attempts=${nextAttempt}/${chain.length}; next=${next?.id ?? "none"}`)
+        // V2 ignores the `http.request` `body.model` rewrite (proven live), so the
+        // resolved rung only takes effect through the pre-selection model boundary.
+        // Switch the session model to the resolved rung, carrying its own
+        // providerID so a cross-provider fallback is honoured; the next request
+        // then runs the fallback. Guarded so an absent API or a provider
+        // rejection never tears down the event subscription.
+        let switchedModel = false
+        if (next?.id && typeof context?.session?.switchModel === "function") {
+          try {
+            await context.session.switchModel({
+              sessionID,
+              model: {
+                ...(next.providerID ? { providerID: next.providerID } : {}),
+                id: next.id,
+              },
+            })
+            // Commit the chain step only now that the switch is confirmed.
+            // Without advancing the tracked model the next failure would re-add
+            // the stale model and resolve the same rung again; the new model is
+            // NOT marked failed here: it becomes the running model and the next
+            // failure marks it before the following walk.
+            state.failedModels = failedModels
+            state.attempts = nextAttempt
+            state.model = next.id
+            if (typeof next.providerID === "string" && next.providerID) state.providerID = next.providerID
+            state.nextModel = next
+            switchedModel = true
+          } catch (error) {
+            console.error(`[oh-my-rigel] Native V2 switchModel failed: session=${sessionID}; model=${next.id}; ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        if (!next?.id || !switchedModel) {
+          if (!next?.id && continueEligible) {
+            await stopQuotaContinuing(sessionID, "models_exhausted", quotaContinue.continueCount(sessionID))
+          }
+          return { kind: "declined" }
+        }
+        if (!continueEligible) return { kind: "claimed", nextModel: next.id, continued: false }
+        try {
+          await context.session.prompt({ sessionID, text: QUOTA_CONTINUE_TEXT, resume: true })
+        } catch (error) {
+          console.error(`[oh-my-rigel] Native V2 quota continue failed: session=${sessionID}; ${error instanceof Error ? error.message : String(error)}`)
+          return { kind: "claimed", nextModel: next.id, continued: false }
+        }
+        const attempt = quotaContinue.recordContinue(sessionID)
+        quotaContinue.logDecision({ sessionID, attempt, outcome: "retrying" })
+        return { kind: "claimed", nextModel: next.id, continued: true, attempt }
+      } finally {
+        quotaContinue.endFailure(sessionID)
+      }
     }
     // Seed a delegated child's fallback state at creation time, so a failure
     // that happens BEFORE `http.request` (an unavailable model or variant
@@ -1669,12 +1755,7 @@ export default {
       // Upstream a0b2e96c3: the manager's event-driven errored-idle check reads
       // the child transcript through the same V2 surface the rules injector uses.
       // An absent session context degrades to "no error" (never a false finalize).
-      readStoppedError: async (sessionID) => {
-        if (typeof context?.session?.context !== "function") return undefined
-        const raw = await context.session.context({ sessionID })
-        const messages = Array.isArray(raw) ? raw : (Array.isArray(raw?.data) ? raw.data : [])
-        return getStoppedSessionErrorInfo(messages)
-      },
+      readStoppedError,
       // Upstream 8e705a122: the retry walker must know the child's fallback chain
       // (explicit user chain or the built-in one) to pick the next served model.
       resolveFallbackChain: (record) => explicitChainFor(record.sessionID, record.agent?.name ?? record.agent),
@@ -1751,6 +1832,7 @@ export default {
     sessionState.registerStore(directoryInstructions)
     sessionState.registerStore(categorySkillReminder)
     sessionState.registerStore({ clear: (sessionID) => { sessionFallback.delete(sessionID) } })
+    sessionState.registerStore(quotaContinue)
     sessionState.registerStore({ clear: (sessionID) => { categoryChildSessions.delete(sessionID) } })
     sessionState.registerStore({ clear: (sessionID) => { backgroundManager.clearSession(sessionID) } })
     sessionState.registerStore({ clear: (sessionID) => { childSessionIDs.delete(sessionID) } })
@@ -2013,7 +2095,7 @@ export default {
             // failed for that session, so the next request resolves the next
             // reachable rung. Independent of the background-handoff wake.
             if (typeof sessionID === "string" && (event.type === "session.execution.failed" || event.type === "session.error")) {
-              const outcome = await applyReactiveFallback(sessionID)
+              const outcome = await applyReactiveFallback(sessionID, event)
               settleClaim(event, outcome.kind === "declined" ? "declined" : "retry-owned")
             }
             // Task 15: a monitor's PTY exit is observed here so its record

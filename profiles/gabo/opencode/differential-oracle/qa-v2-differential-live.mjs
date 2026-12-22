@@ -94,7 +94,8 @@ async function main() {
     //    plugin's reactive fallback uses IS exercised live here (switchModel to
     //    a valid rung, applied and read back), explicitly linked to the hermetic
     //    proof `fallback.reactive-switch` (V1 buildRetryModelPayload vs V2
-    //    resolveFallbackModel).
+    //    resolveFallbackModel). The N56 quota continue loop shares this
+    //    limitation and is exercised by the isolated `qa-v2-quota-continue.mjs`.
     const appliedModel = { providerID: "opencode-go", id: "grok-4.7" }
     const applied = await api("POST", `/api/session/${sessionID}/model`, { model: appliedModel })
     const readApplied = await api("GET", `/api/session/${sessionID}`)

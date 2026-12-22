@@ -380,6 +380,11 @@ export async function driveReactiveFallback(input) {
       await consumed
       await waitFor(() => handle.capture.switchModelCalls.length > 0, { label: "session.switchModel reactive call" })
       const switched = handle.capture.switchModelCalls[0]
+      const sessionID = input.sessionID ?? "ses_entrypoint_child"
+      await waitFor(
+        () => handle.capture.prompts.some((prompt) => prompt?.sessionID === sessionID && prompt?.text === "continue" && prompt?.resume === true),
+        { label: "quota continue prompt after reactive fallback" },
+      )
       return { rung: `${switched.model.providerID}/${switched.model.id}` }
     } finally {
       await stopEntrypoint(handle)

@@ -185,6 +185,9 @@ test("a 3-rung fallback chain consumes 3 attempts total, not 6", async () => {
 
     expect(harness.created.length).toBe(1)
     expect(harness.switched.length).toBe(3)
+    expect(harness.prompts.filter((prompt) => prompt?.text === "continue")).toHaveLength(3)
+    const doubleOwner = harness.created.length > 1
+    expect(doubleOwner).toBe(false)
   } finally {
     await dispose()
   }
@@ -219,6 +222,8 @@ test("a duplicate failure (session.error + session.execution.failed) relaunches 
     await withTimeout(secondConsumed, 3000, "session.execution.failed event")
 
     expect(harness.created.length).toBe(1)
+    expect(harness.switched.length).toBe(1)
+    expect(harness.prompts.filter((prompt) => prompt?.text === "continue")).toHaveLength(1)
   } finally {
     await dispose()
   }
