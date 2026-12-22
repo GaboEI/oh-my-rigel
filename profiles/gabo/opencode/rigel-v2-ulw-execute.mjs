@@ -6,6 +6,15 @@ import { createPrDeliveryBlock, detectWorktree } from "./rigel-v2-ulw-execute-wo
 import { canonicalAgentKey } from "./rigel-v2-native-agent-order.mjs"
 
 export const ULW_EXECUTE_MARKER = "<!-- omo-ulw-execute-context -->"
+export const LIGHT_PROFILE = "light"
+export const LIGHT_PROFILE_MARKER = "Profile: light"
+export const LIGHT_PROFILE_BLOCK = [
+  `\n${LIGHT_PROFILE_MARKER} (explicit opt-in)`,
+  "- One task-owned worktree for the whole plan; do not create a worktree per phase or per checkbox.",
+  "- No per-checkbox gates and no per-step receipts or evidence ledger entries.",
+  "- Bounded-stop gates remain in force: track the failure signature, stop on a repeated signature, the third attempt, or four hours, and mark the checkbox `- [~]` blocked instead of looping.",
+  "- Run one final verification against the plan's acceptance criteria; retries stay within that same bounded stop.",
+].join("\n")
 const TEMPLATE_MARKER = "You are starting an Atlas work session."
 const NOTE_FILES = ["learnings.md", "decisions.md", "issues.md", "problems.md"]
 
@@ -26,8 +35,9 @@ export function parseUlwExecuteRequest(text) {
   const worktree = text.match(/--worktree(?:\s+(\S+))?/)?.[1] ?? null
   const makePr = /--make-pr\b/.test(text)
   const ship = /--ship\b/.test(text)
-  const name = text.replace(/--worktree(?:\s+\S+)?|--make-pr\b|--ship\b|\b(?:ultrawork|ulw)\b/gi, "").trim()
-  return { planName: name || null, worktree, makePr, ship }
+  const light = /--light(?![\w-])/.test(text)
+  const name = text.replace(/--worktree(?:\s+\S+)?|--make-pr\b|--ship\b|\b(?:ultrawork|ulw)\b/gi, "").replace(/--light(?![\w-])/g, "").trim()
+  return { planName: name || null, worktree, makePr, ship, light }
 }
 
 export function substituteSessionContextPlaceholders(text, sessionID, timestamp) {
@@ -123,13 +133,23 @@ export function createUlwExecuteCommand({ context, directory, registeredAgents =
           return context.session.prompt({ sessionID, text: `${TEMPLATE_MARKER}\n${ULW_EXECUTE_MARKER}\nNo unambiguous plan was found.${worktree.block}` })
         }
         state = createBoulderState({ planPath: selected, sessionID, agent, worktreePath: worktree.path, now: now() })
-        writeState(directory, state)
         work = state.works[state.active_work_id]
+        if (input.light) {
+          work.profile = LIGHT_PROFILE
+          Object.assign(state, work)
+        }
+        writeState(directory, state)
         ensureNotepadScaffold({ directory, name: work.plan_name })
       }
+      if (input.light && work.profile !== LIGHT_PROFILE) {
+        work.profile = LIGHT_PROFILE
+        Object.assign(state, work, { works: { ...state.works, [work.work_id]: work } })
+        writeState(directory, state)
+      }
+      const lightBlock = work.profile === LIGHT_PROFILE ? `\n${LIGHT_PROFILE_BLOCK}` : ""
       const timestamp = now().toISOString()
       const template = `${TEMPLATE_MARKER}\n<session-context>\nSession ID: $SESSION_ID\nStarted: $TIMESTAMP\n</session-context>`
-      const delivery = `${substituteSessionContextPlaceholders(template, sessionID, timestamp)}\n${ULW_EXECUTE_MARKER}\nPlan: ${work.active_plan}\nAgent: ${agent}${worktree.block}${createPrDeliveryBlock(input, worktree.path)}`
+      const delivery = `${substituteSessionContextPlaceholders(template, sessionID, timestamp)}\n${ULW_EXECUTE_MARKER}\nPlan: ${work.active_plan}\nAgent: ${agent}${worktree.block}${createPrDeliveryBlock(input, worktree.path)}${lightBlock}`
       return context.session.prompt({ sessionID, text: delivery, resume: true })
     },
   }

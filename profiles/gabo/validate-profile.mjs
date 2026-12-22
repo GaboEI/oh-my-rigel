@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { deriveNativeGates } from "./opencode/rigel-v2-native-config.mjs"
+import { LIGHT_PROFILE_BLOCK, parseUlwExecuteRequest } from "./opencode/rigel-v2-ulw-execute.mjs"
 import { auditSkillReferences, formatFinding } from "./skill-reference-audit.mjs"
 
 const root = dirname(fileURLToPath(import.meta.url))
@@ -200,6 +201,15 @@ walkPersonalPaths(root)
 const profileSerialized = JSON.stringify({ omo, opencode })
 if (/WatchdogVPN|\/home\/gabodev|TAVILY_API_KEY|OPENAI_API_KEY|CODEX_AUTH/i.test(profileSerialized)) fail("profile contains a project rule, personal path, or secret marker")
 if (!manifest.nonGoals?.includes("copy WatchdogVPN skills or commands")) fail("WatchdogVPN exclusion must remain explicit")
+// N29(b): --light is explicit opt-in for reduced ceremony only. No profile key
+// may enable it by default, and the light block must keep the #6 bounded-stop
+// gates and the final acceptance verification intact.
+if (parseUlwExecuteRequest("").light !== false) fail("--light must be explicit opt-in: the default ulw-execute request must not enable it")
+if (/--light(?![\w-])/.test(`${profileSerialized}${JSON.stringify(manifest)}`)) fail("no profile key may enable --light by default")
+if (/\b(?:skip|disable|ignore|waive|omit)\b/i.test(LIGHT_PROFILE_BLOCK)) fail("the ulw-execute light profile must not waive verification")
+for (const required of ["failure signature", "third attempt", "- [~]", "acceptance criteria"]) {
+  if (!LIGHT_PROFILE_BLOCK.includes(required)) fail(`the ulw-execute light profile must keep the #6 bounded-stop gates and final verification: missing ${required}`)
+}
 
 // Native V2 origin invariant: the runtime must derive the server origin from
 // the V2 setup context, an explicit environment origin, or this process's own

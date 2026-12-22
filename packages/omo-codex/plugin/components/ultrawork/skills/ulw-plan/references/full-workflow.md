@@ -119,9 +119,9 @@ After approval and only after the plan is complete, replace the request state at
 }
 ```
 
-`plan_path` must equal `.omo/plans/<validated-slug>.md`; reject absolute paths, `..`, and normalization drift. Bind the file operation to the workspace itself: open the canonical workspace root as a directory descriptor, then open `.omo`, `plans`, and the final file descriptor-relative with no-follow semantics on every segment, requiring directories for ancestors and a regular final file. Compute `plan_sha256` only from bytes read from that final descriptor. If the platform cannot provide that descriptor chain, return `INCONCLUSIVE`; do not substitute path-based validate-then-open checks.
+`plan_path` must equal `.omo/plans/<validated-slug>.md`; reject absolute paths, `..`, and normalization drift. Bind the review to the artifact through a SHA-256 computed with a tool the harness provides: the parent runs `artifact_hash_check` from the intake contract with its own shell tool: before dispatch it walks the target path from the workspace root and requires every ancestor segment (`.omo`, `plans`, and any leading segments) to be a real directory and never a symlink, and the final segment to be a regular file and never a symlink, then records the digest as `plan_sha256`; on completion it repeats the same precheck and hashes the same target again. The residual TOCTOU window between the two hashes (a swap-and-restore of different bytes) is accepted; the binding is digest equality, not one descriptor. No provided read tool exposes a descriptor-relative no-follow open, so no lane is asked for one. A completion that fails the hash check is `INCONCLUSIVE`, and a content-only verdict is never a pass.
 
-Before publishing a round, have the reviewer launcher create the disposable workspace and isolated `CODEX_HOME`, materialize and descriptor-chain digest-verify the plan copy, and persist both literal roots. These OS-temp runtime resources are launcher-owned review infrastructure, not project/source edits; they do not relax the planner's write boundary, and inability to provision them under current policy is `INCONCLUSIVE`. Apply the lifecycle transition table exactly. Every launch, receipt, interruption, and completion CAS compares the persisted workspace, runtime, target, round, and digest binding; a delayed action from a replaced round cannot claim or terminalize the new round. On compaction, resume from persisted round and lane state: dispatch only `pending`, terminalize stranded `launching`, wait only for the matching `in_flight` completion, and never mutate terminal lanes. A matching launch interruption terminalizes the round as inconclusive, invalidates the other lane, and requires a fresh round. Any plan change also invalidates both lanes.
+Before publishing a round, have the reviewer launcher create the disposable workspace and isolated `CODEX_HOME`, materialize the plan copy and verify its SHA-256 with the parent's shell tool, and persist both literal roots. These OS-temp runtime resources are launcher-owned review infrastructure, not project/source edits; they do not relax the planner's write boundary, and inability to provision them under current policy is `INCONCLUSIVE`. Apply the lifecycle transition table exactly. Every launch, receipt, interruption, and completion CAS compares the persisted workspace, runtime, target, round, and digest binding; a delayed action from a replaced round cannot claim or terminalize the new round. On compaction, resume from persisted round and lane state: dispatch only `pending`, terminalize stranded `launching`, wait only for the matching `in_flight` completion, and never mutate terminal lanes. A matching launch interruption terminalizes the round as inconclusive, invalidates the other lane, and requires a fresh round. Any plan change also invalidates both lanes.
 
 ## Approval gate (DO NOT SKIP)
 This gate is the only thing between a finished brief and the plan file, and the one place a planner can loop. Handle it as a decision with durable state, not a passphrase hunt.
@@ -197,20 +197,34 @@ Every reviewer prompt must carry this intake contract with all angle-bracket val
   "runtime_home": "<literal-runtime-home-or-null>",
   "target": "<literal-.omo/plans/validated-slug.md>",
   "first_action": "read_exact_plan_path",
-  "read_mechanism": "open_workspace_root_then_openat_no_follow_each_segment_fstat_read_hash",
+  "read_mechanism": "provided_read_tool_exact_target",
   "artifact_identity": "<literal-plan-sha256>",
   "round_identity": "<literal-review-round-id>",
   "launch_identity": "<literal-launch-id>",
   "required_echo": ["workspace_root", "runtime_home", "target", "artifact_identity", "round_identity", "launch_identity"],
   "required_receipt": ["session_or_process_identity"],
-  "pre_read_validation": ["workspace_relative_canonical_equality", "open_workspace_root_directory_descriptor", "descriptor_relative_no_follow_each_segment", "regular_file"],
+  "pre_read_validation": ["workspace_relative_canonical_equality"],
   "drift_verdict": "INCONCLUSIVE",
-  "drift_conditions": ["read_failure", "path_mismatch", "unsafe_path", "ancestor_descriptor_mismatch", "digest_mismatch", "runtime_home_mismatch", "launch_identity_mismatch", "receipt_identity_mismatch", "stale_or_different_artifact", "incomplete_retrieval"],
+  "drift_conditions": ["read_failure", "path_mismatch", "unsafe_path", "symlink_in_artifact_path", "digest_mismatch", "runtime_home_mismatch", "launch_identity_mismatch", "receipt_identity_mismatch", "stale_or_different_artifact", "incomplete_retrieval"],
+  "artifact_hash_check": {
+    "computed_by": "parent",
+    "tool": "provided_shell_tool",
+    "run_from": "workspace_root",
+    "precheck": "all_ancestors_real_directories_and_final_regular_file_no_symlink",
+    "precheck_requires": ["workspace_relative_canonical_equality", "every_ancestor_segment_real_directory_not_symlink", "final_segment_regular_file_not_symlink"],
+    "commands": ["sha256sum -- <literal-target>", "shasum -a 256 -- <literal-target>", "Get-FileHash -Algorithm SHA256 -LiteralPath <literal-target>"],
+    "runs": ["before_dispatch", "on_completion"],
+    "pass_requires": "live_sha256_equals_artifact_identity",
+    "on_mismatch": "INCONCLUSIVE"
+  },
+  "reviewer_digest_echo": "binding_echo_not_verification",
+  "approval_requires": ["reviewer_okay", "required_echo_matches", "receipt_identity_match", "artifact_hash_check_pass"],
+  "content_only_review": "rejected",
   "forbidden_fallbacks": ["search", "memory", "summaries", "alternate_files"]
 }
 ```
 
-The first action must open the literal workspace root as a directory descriptor, then traverse `.omo`, `plans`, and the final target with descriptor-relative no-follow opens, `fstat` each ancestor as a directory and the final descriptor as a regular file, and hash all bytes read from that same final descriptor. If the platform cannot guarantee this chain, or any path/runtime/launch/receipt/digest check drifts, return `INCONCLUSIVE` before reviewing. Echo the literal workspace, runtime home, target, digest, round, and launch ID; the parent separately matches the completion envelope to the persisted session/process receipt. Never search or use another artifact.
+The reviewer's first action is to read the literal target with the harness's dedicated read tool; it needs no shell, descriptor-relative open, or hashing capability. The parent runs `artifact_hash_check` with its own shell tool from the literal workspace root: before dispatch it requires every ancestor segment of the target path to be a real directory and never a symlink and the final segment to be a regular file and never a symlink, then records the SHA-256 as `artifact_identity`; on completion it repeats the same precheck and hashes the same target again, requiring an identical digest. If any path/runtime/launch/receipt/digest check drifts, the lane is `INCONCLUSIVE`. A reviewer-echoed digest only confirms the binding it was given and is never a verified digest. A completion counts as OKAY only when every `approval_requires` item holds: a plain content review without the matching receipt and a passing parent hash check is rejected, whatever its verdict. Echo the literal workspace, runtime home, target, digest, round, and launch ID; the parent separately matches the completion envelope to the persisted session/process receipt. Never search or use another artifact.
 
 ### Bounded convergence (the review must terminate)
 Review rounds are capped at 5 (unlimited only on explicit user request), and an approval whose only remaining items are notes counts as approval. A finding may BLOCK only when it names at least one `blocker_eligibility` category below with its concrete evidence - an IS row no todo closes, no QA scenario proves, or the approach cannot reach for the named user is such a category; every other finding - speculative durability, replay/crash-recovery, schema, CLI-parsing, state-machine, or hardening concerns the accepted scope never required - is recorded as a non-blocking note and becomes implementation/test work, never plan expansion. After round 1 the blocker ledger FREEZES: later rounds verify accepted ledger blockers, regressions introduced by fixes, and new findings that pass eligibility - they never rediscover the plan from scratch. Fixes apply the smallest edit that resolves the cited blocker; neither reviews nor fixes grow the plan's scope. Every reviewer prompt carries this convergence contract alongside the intake contract. On cap exhaustion without approval: STOP, report outstanding blockers, ask the user - continue / accept / adjust.

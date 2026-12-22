@@ -34,6 +34,20 @@ plan_path: .omo/plans/${slug}.md
 plan_sha256: null
 review_round_id: null
 pending-action: write and review .omo/plans/${slug}.md
+review_binding:
+  read_mechanism: provided_read_tool_exact_target
+  artifact_hash_check:
+    computed_by: parent
+    tool: provided_shell_tool
+    run_from: workspace_root
+    precheck: all_ancestors_real_directories_and_final_regular_file_no_symlink
+    commands: ["sha256sum -- <literal-target>", "shasum -a 256 -- <literal-target>", "Get-FileHash -Algorithm SHA256 -LiteralPath <literal-target>"]
+    runs: [before_dispatch, on_completion]
+    pass_requires: live_sha256_equals_artifact_identity
+    on_mismatch: INCONCLUSIVE
+  reviewer_digest_echo: binding_echo_not_verification
+  approval_requires: [reviewer_okay, required_echo_matches, receipt_identity_match, artifact_hash_check_pass]
+  content_only_review: rejected
 review:
   momus:
     status: pending
