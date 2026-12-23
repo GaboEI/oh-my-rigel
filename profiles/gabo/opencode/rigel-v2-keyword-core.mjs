@@ -115,6 +115,11 @@ export function isGptModel(model) {
   return typeof model === "string" && extractModelName(model).toLowerCase().includes("gpt")
 }
 
+export function isDeepseekV41FlashModel(model) {
+  return typeof model === "string"
+    && /^deepseek-(?:v4(?:[.-]1|p1)-)?flash(?:$|[-:@])/.test(extractModelName(model).toLowerCase())
+}
+
 export function isGlmModel(model) {
   return typeof model === "string" && extractModelName(model).toLowerCase().includes("glm")
 }
@@ -128,7 +133,7 @@ export function isGeminiModel(model) {
 
 export function getUltraworkSource(agentName, modelID) {
   if (isPlannerAgent(agentName)) return "planner"
-  if (modelID && isGptModel(modelID)) return "gpt"
+  if (modelID && (isGptModel(modelID) || isDeepseekV41FlashModel(modelID))) return "gpt"
   if (modelID && isGeminiModel(modelID)) return "gemini"
   if (modelID && isGlmModel(modelID)) return "glm"
   return "default"

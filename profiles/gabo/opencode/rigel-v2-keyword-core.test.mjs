@@ -6,6 +6,7 @@ import {
   extractPromptText,
   getUltraworkSource,
   isGeminiModel,
+  isDeepseekV41FlashModel,
   isGlmModel,
   isGptModel,
   isNonOmoAgent,
@@ -17,6 +18,7 @@ import {
   removeSystemReminders,
 } from "./rigel-v2-keyword-core.mjs"
 import { loadV1Oracle } from "./test-support/v1-oracle.mjs"
+import { createKeywordSeam } from "./rigel-v2-native-keyword-seam.mjs"
 
 // Fixture message bodies: stand-ins for the V1 prompt texts T12 will pass in.
 // Shape only matters for joined-guidance and already-injected assertions.
@@ -284,6 +286,58 @@ describe("Rigel V2 keyword core: agent and model routing", () => {
     expect(getUltraworkSource("sisyphus", "zai/glm-5")).toBe("glm")
     expect(getUltraworkSource("sisyphus", "anthropic/claude-sonnet-4-6")).toBe("default")
     expect(getUltraworkSource(undefined, undefined)).toBe("default")
+  })
+
+  test("DeepSeek V4.1 Flash family routes to the GPT ultrawork prompt", () => {
+    // given
+    const positives = [
+      "opencode-go/deepseek-v4.1-flash",
+      "deepseek-v4p1-flash",
+      "deepseek-v4-1-flash",
+      "deepseek-flash",
+      "deepseek-v4.1-flash:free",
+      "deepseek-v4.1-flash@2026",
+    ]
+    const negatives = [
+      "deepseek-v4-flash",
+      "deepseek-v4-pro",
+      "anthropic/claude-sonnet-4-6",
+      undefined,
+    ]
+
+    // when / then
+    for (const model of positives) {
+      expect(isDeepseekV41FlashModel(model), String(model)).toBe(true)
+      expect(getUltraworkSource("sisyphus", model), String(model)).toBe("gpt")
+    }
+    for (const model of negatives) {
+      expect(isDeepseekV41FlashModel(model), String(model)).toBe(false)
+      expect(getUltraworkSource("sisyphus", model), String(model)).toBe("default")
+    }
+  })
+
+  test("planner precedence holds for DeepSeek V4.1 Flash", () => {
+    // given / when / then
+    expect(getUltraworkSource("prometheus", "deepseek-v4.1-flash")).toBe("planner")
+    expect(getUltraworkSource("plan-mode", "opencode-go/deepseek-v4.1-flash")).toBe("planner")
+  })
+
+  test("DeepSeek V4.1 Flash selects the same ultrawork body as GPT in a root session", () => {
+    // given
+    const seam = createKeywordSeam({
+      ultraworkPrompts: { default: "DEFAULT BODY", gpt: "GPT BODY" },
+    })
+    const parts = [{ type: "text", text: "ulw" }]
+
+    // when
+    const deepseek = seam.decide({ parts, agent: "sisyphus", modelID: "opencode-go/deepseek-v4.1-flash" })
+    const gpt = seam.decide({ parts, agent: "sisyphus", modelID: "openai/gpt-5.2" })
+    const fallback = seam.decide({ parts, agent: "sisyphus", modelID: "anthropic/claude-sonnet-4-6" })
+
+    // then
+    expect(deepseek.decision.promptSource).toBe("gpt")
+    expect(deepseek.directive).toBe(gpt.directive)
+    expect(deepseek.directive).not.toBe(fallback.directive)
   })
 
   test("differential: agent/model routing agrees with the V1 source detector", async () => {
