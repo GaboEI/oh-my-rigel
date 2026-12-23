@@ -1,9 +1,11 @@
-import { expect, test } from "bun:test"
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
+import { expect, spyOn, test } from "bun:test"
+import * as childProcess from "node:child_process"
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import {
   createLookAtTool,
+  convertImageToJpeg,
   extractChildFailure,
   normalizeArgs,
   validateArgs,
@@ -247,6 +249,33 @@ test("look_at reports the V1 conversion error when no converter is available", (
       expect(prepared.value.files[0].mime).toBe("image/jpeg")
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("look_at image conversion spawns sips and convert with windowsHide", () => {
+  const dir = mkdtempSync(join(tmpdir(), "look-at-hide-"))
+  const originalPlatform = process.platform
+  const execFileSyncSpy = spyOn(childProcess, "execFileSync").mockImplementation((command, args) => {
+    if (command !== "sips") writeFileSync(args[args.length - 1], "jpeg")
+    return ""
+  })
+  Object.defineProperty(process, "platform", { value: "darwin", configurable: true })
+  let outputPath
+  try {
+    const inputPath = join(dir, "photo.heic")
+    writeFileSync(inputPath, "not-a-real-heic")
+    outputPath = convertImageToJpeg(inputPath, "image/heic")
+    expect(existsSync(outputPath)).toBe(true)
+    expect(execFileSyncSpy).toHaveBeenCalledTimes(2)
+    const calls = execFileSyncSpy.mock.calls
+    expect(calls[0][0]).toBe("sips")
+    expect(calls[1][0]).toBe("convert")
+    expect(calls.map((call) => call[2]?.windowsHide)).toEqual([true, true])
+  } finally {
+    execFileSyncSpy.mockRestore()
+    Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true })
+    if (outputPath) rmSync(dirname(outputPath), { recursive: true, force: true })
     rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -97,13 +97,13 @@ export function convertImageToJpeg(inputPath, mimeType) {
   try {
     if (process.platform === "darwin") {
       try {
-        childProcess.execFileSync("sips", ["-s", "format", "jpeg", "--", inputPath, "--out", outputPath], { stdio: "pipe", encoding: "utf-8", timeout: CONVERSION_TIMEOUT_MS })
+        childProcess.execFileSync("sips", ["-s", "format", "jpeg", "--", inputPath, "--out", outputPath], { stdio: "pipe", encoding: "utf-8", timeout: CONVERSION_TIMEOUT_MS, windowsHide: true })
         if (existsSync(outputPath)) return outputPath
       } catch { /* fall through to ImageMagick */ }
     }
     try {
       const imagemagickCommand = process.platform === "darwin" ? "convert" : "magick"
-      childProcess.execFileSync(imagemagickCommand, ["--", inputPath, outputPath], { stdio: "pipe", encoding: "utf-8", timeout: CONVERSION_TIMEOUT_MS })
+      childProcess.execFileSync(imagemagickCommand, ["--", inputPath, outputPath], { stdio: "pipe", encoding: "utf-8", timeout: CONVERSION_TIMEOUT_MS, windowsHide: true })
       if (existsSync(outputPath)) return outputPath
     } catch { /* fall through to the error below */ }
     throw new Error(
