@@ -337,3 +337,72 @@ test("resolveExplicitPinForDelegation: a custom agent with a pin is allowed", ()
   expect(result.kind).toBe("resolved")
   expect(result.model).toEqual({ providerID: "opencode", id: "big-pickle" })
 })
+
+test("N19 resolveExplicitPinForDelegation: a connected provider without the pinned id is reported as unlisted with typed fields", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-missing",
+    availableModels: [{ providerID: "openai", id: "gpt-6-luna-fast", enabled: true }],
+    excludeModels: [],
+    defaultRoute: "opencode/big-pickle",
+    agent: { id: "my-reviewer", name: "my-reviewer" },
+    configKey: "agents.my-reviewer.model",
+  })
+  expect(result.kind).toBe("error")
+  expect(result.code).toBe("model_unavailable")
+  expect(result.attemptedChain).toEqual([{ providers: ["openai"], model: "gpt-missing" }])
+  expect(result.missingProviders).toEqual([])
+  expect(result.configKey).toBe("agents.my-reviewer.model")
+  expect(result.message).toContain("gpt-missing (openai)")
+  expect(result.message).toContain("does not list")
+  expect(result.message).not.toContain("not connected")
+  expect(result.message).toContain("opencode/big-pickle")
+  expect(result.message).toContain("No child was spawned.")
+})
+
+test("N19 resolveExplicitPinForDelegation: a pin on a disconnected provider lists it in missingProviders", () => {
+  const result = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-missing",
+    availableModels: [{ providerID: "opencode", id: "big-pickle", enabled: true }],
+    excludeModels: [],
+    defaultRoute: "opencode/big-pickle",
+    agent: { id: "my-reviewer", name: "my-reviewer" },
+    configKey: "agents.my-reviewer.model",
+  })
+  expect(result.kind).toBe("error")
+  expect(result.code).toBe("model_unavailable")
+  expect(result.attemptedChain).toEqual([{ providers: ["openai"], model: "gpt-missing" }])
+  expect(result.missingProviders).toEqual(["openai"])
+  expect(result.message).toContain("gpt-missing (openai)")
+  expect(result.message).toContain("not connected")
+  expect(result.message).toContain("No child was spawned.")
+})
+
+test("N19 resolveExplicitPinForDelegation: excluded and allow-listed pins name their filter", () => {
+  const excluded = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-6-luna-fast",
+    availableModels: PIN_INVENTORY,
+    excludeModels: ["openai/gpt-6-luna-fast"],
+    defaultRoute: "opencode/big-pickle",
+    agent: { id: "my-reviewer", name: "my-reviewer" },
+    configKey: "agents.my-reviewer.model",
+  })
+  const blocked = resolveExplicitPinForDelegation({
+    pin: "openai/gpt-6-luna-fast",
+    availableModels: PIN_INVENTORY,
+    excludeModels: [],
+    allowedProviders: ["anthropic"],
+    defaultRoute: "opencode/big-pickle",
+    agent: { id: "my-reviewer", name: "my-reviewer" },
+    configKey: "agents.my-reviewer.model",
+  })
+  expect(excluded.code).toBe("model_unavailable")
+  expect(excluded.missingProviders).toEqual([])
+  expect(excluded.configKey).toBe("agents.my-reviewer.model")
+  expect(excluded.message).toContain("exclude_models")
+  expect(excluded.message).toContain("No child was spawned.")
+  expect(blocked.code).toBe("model_unavailable")
+  expect(blocked.missingProviders).toEqual([])
+  expect(blocked.message).toContain("task.allowedProviders")
+  expect(blocked.message).toContain("openai/gpt-6-luna-fast")
+  expect(blocked.message).toContain("No child was spawned.")
+})

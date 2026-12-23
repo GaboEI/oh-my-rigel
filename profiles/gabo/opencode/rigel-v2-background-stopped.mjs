@@ -20,6 +20,10 @@ function isRecord(value) {
 function describeSessionError(error) {
   if (!isRecord(error)) return String(error)
   const data = isRecord(error.data) ? error.data : undefined
+  const carried = typeof error.modelUnavailableText === "string" && error.modelUnavailableText.trim()
+    ? error.modelUnavailableText
+    : (typeof data?.modelUnavailableText === "string" && data.modelUnavailableText.trim() ? data.modelUnavailableText : undefined)
+  if (carried) return carried
   const message = typeof data?.message === "string" ? data.message
     : typeof error.message === "string" ? error.message
       : undefined

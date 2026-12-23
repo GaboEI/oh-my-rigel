@@ -1902,3 +1902,29 @@ describe("#given a fallback rung with reasoning and a host capability list", () 
     await manager.dispose()
   })
 })
+
+test("N19 failed background handoff forwards the consolidated model error text carried by the stopped error", async () => {
+  const handoffs = []
+  const manager = createBackgroundManager({
+    startChild: async (descriptor, onSession) => {
+      onSession("ses_model_text")
+      return { sessionID: "ses_model_text" }
+    },
+    runHandoff: async (item) => { handoffs.push(item) },
+    readStoppedError: async () => ({
+      name: "Error",
+      message: "model unavailable",
+      modelUnavailableText: 'Category "quick" has no usable model: task.allowedProviders blocks its chain. No child was spawned.',
+    }),
+  })
+  const decision = manager.admit({ taskId: "t-model-text", parentSessionID: "p", agent: { name: "x" }, prompt: "work", modelKey: "m" })
+  await decision.ready
+
+  await manager.handleChildFailure({ sessionID: "ses_model_text" })
+  await manager.whenIdle()
+
+  expect(handoffs).toHaveLength(1)
+  expect(handoffs[0].child.error).toContain('Category "quick" has no usable model')
+  expect(handoffs[0].child.error).toContain("No child was spawned.")
+  await manager.dispose()
+})

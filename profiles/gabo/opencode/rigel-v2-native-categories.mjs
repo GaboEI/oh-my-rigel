@@ -14,6 +14,7 @@ import manifest from "./rigel-v2-category-manifest.mjs"
 import { categoryChain, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { allowedProvidersBlockedError, isModelProviderAllowed, isProviderAllowed } from "./rigel-v2-native-allowed-providers.mjs"
+import { attachModelUnavailableDiagnostic, describeChainUnavailable } from "./rigel-v2-native-model-error-text.mjs"
 
 function dataOf(response) {
   return Array.isArray(response) ? response : (response?.data ?? [])
@@ -201,8 +202,32 @@ export async function resolveCategory(client, location, categoryName, options = 
       const declaredRungs = userChain ?? (singleRung ? [singleRung] : [])
       const permittedRungs = userChain ? permittedUserChain : permittedSingle
       if (declaredRungs.length > 0 && permittedRungs?.length === 0) {
-        if (allowedProviders !== undefined) throw allowedProvidersBlockedError({ ...firstBlockedTarget(declaredRungs, explicitModel), allowedProviders })
-        throw Object.assign(new Error(`Category "${name}" declared model(s) (${requested}) are all excluded by exclude_models.`), { code: "model_unavailable" })
+        const declaredChainForError = userChain
+          ? mergeChainRungs(userChain, fallbackModels)
+          : singleRung
+            ? [{ ...singleRung, ...(userConfig?.variant ? { variant: userConfig.variant } : {}) }, ...(fallbackModels ?? [])]
+            : (fallbackModels ?? [])
+        const errorConfigKey = userChain
+          ? `categories.${name}.models`
+          : explicitModel
+            ? `categories.${name}.model`
+            : `categories.${name}.fallback_models`
+        const diagnostic = describeChainUnavailable({
+          target: `category:${name}`,
+          chain: declaredChainForError,
+          availableModels: available,
+          excludeModels,
+          allowedProviders,
+          configKey: errorConfigKey,
+        })
+        if (allowedProviders !== undefined) {
+          const blocked = allowedProvidersBlockedError({ ...firstBlockedTarget(declaredRungs, explicitModel), allowedProviders })
+          blocked.message = `${blocked.message} ${diagnostic.text}`
+          throw attachModelUnavailableDiagnostic(blocked, diagnostic)
+        }
+        const error = Object.assign(new Error(`Category "${name}" declared model(s) (${requested}) are all excluded by exclude_models.`), { code: "model_unavailable" })
+        error.message = `${error.message} ${diagnostic.text}`
+        throw attachModelUnavailableDiagnostic(error, diagnostic)
       }
       throw new Error(`Category "${name}" was pinned to the user model(s) (${requested}), none of which is available in this OpenCode V2 location. Available models: ${available.map(modelKey).filter(Boolean).sort().join(", ")}`)
     }

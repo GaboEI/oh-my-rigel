@@ -753,3 +753,134 @@ describe("allowedProviders enforcement in the native runtime", () => {
     await dispose()
   })
 })
+
+describe("N19 consolidated allowedProviders diagnostics", () => {
+  test("a named agent chain fully blocked by task.allowedProviders carries every rung, config key and missingProviders", async () => {
+    const home = tempDir("rigel-allowed-rt-n19-home-")
+    const work = tempDir("rigel-allowed-rt-n19-work-")
+    writeLiveConfig(home, {
+      task: { allowedProviders: ["anthropic"] },
+      agents: {
+        explore: {
+          fallback_models: ["openai/gpt-6-luna-fast", "opencode-go/kimi-k3"],
+        },
+      },
+    })
+    process.env.HOME = home
+    const harness = runtimeHarness({
+      inventory: [
+        modelRow("openai", "gpt-6-luna-fast"),
+        modelRow("opencode-go", "kimi-k3"),
+        modelRow("anthropic", "claude-opus-5-5"),
+      ],
+      directory: work,
+    })
+
+    const dispose = await plugin.setup(harness.context)
+    let caught
+    try {
+      await harness.definition.execute({ subagent_type: "explore", prompt: "Work." }, { sessionID: "ses_parent" })
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught.code).toBe("model_unavailable")
+    expect(caught.configKey).toBe("agents.explore.fallback_models")
+    expect(caught.attemptedChain).toEqual([
+      { providers: ["openai"], model: "gpt-6-luna-fast" },
+      { providers: ["opencode-go"], model: "kimi-k3" },
+    ])
+    expect(caught.missingProviders).toEqual([])
+    expect(caught.message).toContain("gpt-6-luna-fast (openai)")
+    expect(caught.message).toContain("kimi-k3 (opencode-go)")
+    expect(caught.message).toContain("task.allowedProviders")
+    expect(caught.message).toContain("No child was spawned.")
+    expect(caught.message).not.toContain("not connected")
+    expect(harness.createdSessions).toHaveLength(0)
+    await dispose()
+  })
+
+  test("a named agent authored with models reports the exact config key for Sisyphus-Junior", async () => {
+    const home = tempDir("rigel-allowed-rt-n19-models-sj-home-")
+    const work = tempDir("rigel-allowed-rt-n19-models-sj-work-")
+    writeLiveConfig(home, {
+      task: { allowedProviders: ["anthropic"] },
+      agents: {
+        "Sisyphus-Junior": { models: ["openai/gpt-x", "openai/gpt-y"] },
+      },
+    })
+    process.env.HOME = home
+    const harness = runtimeHarness({
+      inventory: [
+        modelRow("openai", "gpt-x"),
+        modelRow("openai", "gpt-y"),
+        modelRow("anthropic", "claude-opus-5-5"),
+      ],
+      directory: work,
+    })
+
+    const dispose = await plugin.setup(harness.context)
+    let caught
+    try {
+      await harness.definition.execute({ subagent_type: "Sisyphus-Junior", prompt: "Work." }, { sessionID: "ses_parent" })
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught.code).toBe("model_unavailable")
+    expect(caught.configKey).toBe("agents.Sisyphus-Junior.models")
+    expect(caught.message).toContain("Fix:")
+    const fix = caught.message.slice(caught.message.indexOf("Fix:"))
+    expect(fix).toContain("agents.Sisyphus-Junior.models")
+    expect(caught.attemptedChain).toEqual([
+      { providers: ["openai"], model: "gpt-x" },
+      { providers: ["openai"], model: "gpt-y" },
+    ])
+    expect(harness.createdSessions).toHaveLength(0)
+    await dispose()
+  })
+
+  test("a display-named agent authored with models reports the exact config key for Momus - Plan Critic", async () => {
+    const home = tempDir("rigel-allowed-rt-n19-models-momus-home-")
+    const work = tempDir("rigel-allowed-rt-n19-models-momus-work-")
+    writeLiveConfig(home, {
+      task: { allowedProviders: ["anthropic"] },
+      agents: {
+        "Momus - Plan Critic": { models: ["openai/gpt-x"] },
+      },
+    })
+    process.env.HOME = home
+    const harness = runtimeHarness({
+      inventory: [
+        modelRow("openai", "gpt-x"),
+        modelRow("anthropic", "claude-opus-5-5"),
+      ],
+      agents: [
+        { id: "explore", name: "explore", mode: "subagent" },
+        { id: "Sisyphus-Junior", name: "Sisyphus-Junior", mode: "subagent" },
+        { id: "momus", name: "Momus - Plan Critic", mode: "subagent" },
+      ],
+      directory: work,
+    })
+
+    const dispose = await plugin.setup(harness.context)
+    let caught
+    try {
+      await harness.definition.execute({ subagent_type: "Momus - Plan Critic", prompt: "Work." }, { sessionID: "ses_parent" })
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught.code).toBe("model_unavailable")
+    expect(caught.configKey).toBe("agents.Momus - Plan Critic.models")
+    expect(caught.message).toContain("Fix:")
+    const fix = caught.message.slice(caught.message.indexOf("Fix:"))
+    expect(fix).toContain("agents.Momus - Plan Critic.models")
+    expect(caught.attemptedChain).toEqual([{ providers: ["openai"], model: "gpt-x" }])
+    expect(harness.createdSessions).toHaveLength(0)
+    await dispose()
+  })
+})

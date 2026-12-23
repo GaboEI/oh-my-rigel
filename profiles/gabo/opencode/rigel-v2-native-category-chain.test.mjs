@@ -670,3 +670,65 @@ test("N56 quota continue switches to the next declared category rung and sends c
     },
   })
 })
+
+test("N19 explicit category blocked by allowedProviders carries every rung, missingProviders and configKey", async () => {
+  const error = await withRuntime({
+    config: {
+      task: { allowedProviders: ["anthropic"] },
+      categories: {
+        quick: { models: ["openai/gpt-6-luna", "opencode-go/deepseek-v4.1-flash"] },
+      },
+    },
+    inventory: [...DECLARED_INVENTORY, ...DECOY_INVENTORY, "anthropic/claude-opus-5-5"],
+    run: async (harness) => {
+      const caught = await captureError(harness.definition.execute({ category: "quick", prompt: "Work." }, { sessionID: "ses_parent" }))
+      expect(harness.createdSessions).toHaveLength(0)
+      return caught
+    },
+  })
+  expect(error).toBeInstanceOf(Error)
+  expect(error.code).toBe("model_unavailable")
+  expect(error.configKey).toBe("categories.quick.models")
+  expect(error.attemptedChain).toEqual([
+    { providers: ["openai"], model: "gpt-6-luna" },
+    { providers: ["opencode-go"], model: "deepseek-v4.1-flash" },
+  ])
+  expect(error.missingProviders).toEqual([])
+  expect(error.message).toContain("gpt-6-luna (openai)")
+  expect(error.message).toContain("deepseek-v4.1-flash (opencode-go)")
+  expect(error.message.indexOf("gpt-6-luna")).toBeLessThan(error.message.indexOf("deepseek-v4.1-flash"))
+  expect(error.message).toContain("categories.quick.models")
+  expect(error.message).toContain("task.allowedProviders")
+  expect(error.message).toContain("No child was spawned.")
+  expect(error.message).not.toContain("not connected")
+})
+
+test("N19 explicit category excluded by exclude_models names the filter instead of claiming disconnected providers", async () => {
+  const error = await withRuntime({
+    config: {
+      exclude_models: ["openai/gpt-6-luna", "opencode-go/deepseek-v4.1-flash"],
+      categories: {
+        quick: { models: ["openai/gpt-6-luna", "opencode-go/deepseek-v4.1-flash"] },
+      },
+    },
+    inventory: [...DECLARED_INVENTORY, ...DECOY_INVENTORY],
+    run: async (harness) => {
+      const caught = await captureError(harness.definition.execute({ category: "quick", prompt: "Work." }, { sessionID: "ses_parent" }))
+      expect(harness.createdSessions).toHaveLength(0)
+      return caught
+    },
+  })
+  expect(error).toBeInstanceOf(Error)
+  expect(error.code).toBe("model_unavailable")
+  expect(error.configKey).toBe("categories.quick.models")
+  expect(error.attemptedChain).toEqual([
+    { providers: ["openai"], model: "gpt-6-luna" },
+    { providers: ["opencode-go"], model: "deepseek-v4.1-flash" },
+  ])
+  expect(error.missingProviders).toEqual([])
+  expect(error.message).toContain("gpt-6-luna (openai)")
+  expect(error.message).toContain("deepseek-v4.1-flash (opencode-go)")
+  expect(error.message).toContain("exclude_models")
+  expect(error.message).not.toContain("not connected")
+  expect(error.message).toContain("No child was spawned.")
+})

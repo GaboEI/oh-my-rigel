@@ -21,9 +21,15 @@ import {
   categoryTaskPrompt,
   listV2ModelsFromClients,
   mergeCategories,
+  normalizeUserChainEntry,
   resolveCategoryFromClients,
 } from "./rigel-v2-native-categories.mjs"
-import { agentOverrideChain, agentOverrideFor, filterExcludedModelRungs, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain, resolveExplicitPinForDelegation } from "./rigel-v2-native-explicit-chain.mjs"
+import {
+  attachModelUnavailableDiagnostic,
+  describeChainUnavailable,
+  describePinnedModelUnavailable,
+} from "./rigel-v2-native-model-error-text.mjs"
+import { agentOverrideChain, agentOverrideFor, filterExcludedModelRungs, normalizeAgentOverrideKey, resolveAgentDelegationModel, resolveAuthoritativeAgentOverrides, resolveEffectiveChain, resolveExplicitPinForDelegation } from "./rigel-v2-native-explicit-chain.mjs"
 import { allowedProvidersBlockedError, isModelProviderAllowed, modelIdOf, providerOfModel } from "./rigel-v2-native-allowed-providers.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { createNativeNoSisyphusGptEnforcement } from "./rigel-v2-native-no-sisyphus-gpt.mjs"
@@ -777,6 +783,11 @@ export default {
       ? "round_robin"
       : "sequential"
     const agentOverrides = resolveAuthoritativeAgentOverrides({ live: liveOverridesSource })
+    const declaredAgentConfigKeys = liveOverridesSource.state === "loaded"
+      && liveOverridesSource.agentConfigKeys
+      && typeof liveOverridesSource.agentConfigKeys === "object"
+      ? liveOverridesSource.agentConfigKeys
+      : {}
     // `task.allowedProviders`: user-only allow-list for delegated children.
     // Unset keeps the historical behavior; empty/malformed/unreadable fails
     // closed (no delegation) with a diagnostic. Resolved once at setup beside
@@ -1106,9 +1117,9 @@ export default {
     // N56: quota continue loop state, independent of sessionFallback/chain size.
     const quotaContinue = createQuotaContinueController()
     let inventoryFailureLogged = false
-    const readAvailableModels = async () => {
+    const readModelInventory = async () => {
       try {
-        return filterModelInventory(await listV2ModelsFromClients([context, context?.client], location), excludeModels)
+        return await listV2ModelsFromClients([context, context?.client], location)
       } catch (error) {
         if (!inventoryFailureLogged) {
           inventoryFailureLogged = true
@@ -1116,6 +1127,10 @@ export default {
         }
         return undefined
       }
+    }
+    const readAvailableModels = async () => {
+      const rows = await readModelInventory()
+      return rows === undefined ? undefined : filterModelInventory(rows, excludeModels)
     }
     // Resolve a category against an exclusion-filtered inventory so a pinned
     // model that `exclude_models` keeps out is treated as unavailable and the
@@ -1154,6 +1169,63 @@ export default {
       const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: effectiveUserCategories, allowedProviders, excludeModels })
       return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels, allowedProviders) }
     }
+    const agentConfigKeyFor = (agent, override) => {
+      const canonical = normalizeAgentOverrideKey(agent?.id ?? agent?.name ?? "")
+      const declared = canonical ? declaredAgentConfigKeys[canonical] : undefined
+      if (declared && typeof declared.key === "string" && declared.key && typeof declared.field === "string" && declared.field) {
+        return `agents.${declared.key}.${declared.field}`
+      }
+      const base = String(agent?.id ?? agent?.name ?? "agent").trim().split(/\s+-\s+/)[0].toLocaleLowerCase() || "agent"
+      if (Array.isArray(override?.models) && override.models.length > 0) return `agents.${base}.models`
+      if (typeof override?.model === "string" && override.model.trim()) return `agents.${base}.model`
+      if (Array.isArray(override?.fallback_models) && override.fallback_models.length > 0) return `agents.${base}.fallback_models`
+      return `agents.${base}.models`
+    }
+    const categoryConfigKeyFor = (name) => {
+      const config = userCategories && typeof userCategories === "object" ? userCategories[name] : undefined
+      if (Array.isArray(config?.models) && config.models.length > 0) return `categories.${name}.models`
+      if (typeof config?.model === "string" && config.model.trim()) return `categories.${name}.model`
+      if (Array.isArray(config?.fallback_models) && config.fallback_models.length > 0) return `categories.${name}.fallback_models`
+      return `categories.${name}.models`
+    }
+    const declaredUserCategoryChain = (name) => {
+      const config = userCategories && typeof userCategories === "object" ? userCategories[name] : undefined
+      if (!config) return undefined
+      const rungs = []
+      const push = (entry) => {
+        const rung = normalizeUserChainEntry(entry)
+        if (rung) rungs.push(rung)
+      }
+      if (Array.isArray(config.models) && config.models.length > 0) {
+        for (const entry of config.models) push(entry)
+        if (Array.isArray(config.fallback_models)) for (const entry of config.fallback_models) push(entry)
+      } else if (typeof config.model === "string" && config.model.trim()) {
+        push({ model: config.model.trim(), ...(typeof config.variant === "string" && config.variant ? { variant: config.variant } : {}) })
+        if (Array.isArray(config.fallback_models)) for (const entry of config.fallback_models) push(entry)
+      } else if (Array.isArray(config.fallback_models) && config.fallback_models.length > 0) {
+        for (const entry of config.fallback_models) push(entry)
+      }
+      const seen = new Set()
+      return rungs.filter((rung) => {
+        const key = `${(rung.providers ?? []).map((provider) => String(provider).toLowerCase()).join("|")}::${String(rung.model ?? "").toLowerCase()}::${rung.variant ?? ""}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+    }
+    const chainDiagnosticFor = async ({ isCategoryTarget, category, agent, override }) => {
+      const target = isCategoryTarget ? `category:${category.name}` : `agent:${agent?.id ?? agent?.name ?? ""}`
+      const configKey = isCategoryTarget ? categoryConfigKeyFor(category.name) : agentConfigKeyFor(agent, override)
+      let chain = isCategoryTarget ? declaredUserCategoryChain(category.name) : agentOverrideChain(override)
+      if (isCategoryTarget && (!Array.isArray(chain) || chain.length === 0)) {
+        const fallback = Array.isArray(category.fallbackChain) ? category.fallbackChain : []
+        const head = category.model ? rungFromResolvedModel(category.model) : undefined
+        chain = head ? [head, ...fallback.filter((rung) => !rungMatchesResolvedModel(rung, category.model))] : fallback
+      }
+      if (!Array.isArray(chain)) chain = []
+      const availableModels = await readModelInventory()
+      return describeChainUnavailable({ target, chain, availableModels, excludeModels, allowedProviders, configKey })
+    }
     // The model a DELEGATED CHILD starts on. A category delegation uses the
     // category's already inventory-resolved model. A named-agent delegation walks
     // the agent's JSON ordered chain (`agents.<id>.model` + `.fallback_models`)
@@ -1177,16 +1249,22 @@ export default {
       if (requestedModel !== undefined && requestedModel !== null && requestedModel !== "") {
         const pin = resolveExplicitPinForDelegation({
           pin: requestedModel,
-          availableModels: await readAvailableModels(),
+          availableModels: await readModelInventory(),
           excludeModels,
           defaultRoute: category?.model ?? override?.model,
           agent,
           allowedProviders,
           ...(isCategoryTarget ? { builtin: false } : {}),
+          configKey: isCategoryTarget ? categoryConfigKeyFor(category.name) : agentConfigKeyFor(agent, override),
+          target,
         })
         if (pin.kind === "error") {
           const error = new Error(pin.message)
           error.code = pin.code
+          if (pin.attemptedChain !== undefined) error.attemptedChain = pin.attemptedChain
+          if (pin.missingProviders !== undefined) error.missingProviders = pin.missingProviders
+          if (pin.configKey !== undefined) error.configKey = pin.configKey
+          if (typeof pin.modelUnavailableText === "string") error.modelUnavailableText = pin.modelUnavailableText
           throw error
         }
         return pin.model
@@ -1208,11 +1286,16 @@ export default {
         const provider = providerOfModel(category.model)
         const model = modelIdOf(category.model)
         if (allowedProviders !== undefined && allowedChain.length === 0) {
-          throw allowedProvidersBlockedError({ ...(provider && model ? { provider, model } : {}), allowedProviders })
+          const blocked = allowedProvidersBlockedError({ ...(provider && model ? { provider, model } : {}), allowedProviders })
+          const diagnostic = await chainDiagnosticFor({ isCategoryTarget: true, category, agent, override })
+          blocked.message = `${blocked.message} ${diagnostic.text}`
+          throw attachModelUnavailableDiagnostic(blocked, diagnostic)
         }
         const error = new Error(`Category "${category.name}" has no reachable model in its declared chain.`)
         error.code = "model_unavailable"
-        throw error
+        const diagnostic = await chainDiagnosticFor({ isCategoryTarget: true, category, agent, override })
+        error.message = `${error.message} ${diagnostic.text}`
+        throw attachModelUnavailableDiagnostic(error, diagnostic)
       }
       if (category?.model) {
         if (isModelProviderAllowed(category.model, allowedProviders) && !isModelExcluded(category.model, excludeModels)) return category.model
@@ -1223,15 +1306,31 @@ export default {
         const next = resolveFallbackModel({ chain, availableModels, excludeModels, allowedProviders, distribution, target })
         if (next) return next
       }
-      const resolved = await resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels, { distribution, target, allowedProviders })
+      let resolved
+      try {
+        resolved = await resolveAgentDelegationModel(override, await readAvailableModels(), excludeModels, { distribution, target, allowedProviders })
+      } catch (error) {
+        if (error instanceof Error && error.code === "model_unavailable" && !Array.isArray(error.attemptedChain)) {
+          const diagnostic = await chainDiagnosticFor({ isCategoryTarget, category, agent, override })
+          error.message = `${error.message} ${diagnostic.text}`
+          attachModelUnavailableDiagnostic(error, diagnostic)
+        }
+        throw error
+      }
       if (allowedProviders !== undefined) {
         if (!resolved) {
           const provider = providerOfModel(category?.model)
           const model = modelIdOf(category?.model)
-          throw allowedProvidersBlockedError({ ...(provider && model ? { provider, model } : {}), allowedProviders })
+          const blocked = allowedProvidersBlockedError({ ...(provider && model ? { provider, model } : {}), allowedProviders })
+          const diagnostic = await chainDiagnosticFor({ isCategoryTarget, category, agent, override })
+          blocked.message = `${blocked.message} ${diagnostic.text}`
+          throw attachModelUnavailableDiagnostic(blocked, diagnostic)
         }
         if (!isModelProviderAllowed(resolved, allowedProviders)) {
-          throw allowedProvidersBlockedError({ provider: resolved.providerID, model: resolved.id, allowedProviders })
+          const blocked = allowedProvidersBlockedError({ provider: resolved.providerID, model: resolved.id, allowedProviders })
+          const diagnostic = await chainDiagnosticFor({ isCategoryTarget, category, agent, override })
+          blocked.message = `${blocked.message} ${diagnostic.text}`
+          throw attachModelUnavailableDiagnostic(blocked, diagnostic)
         }
       }
       return resolved
@@ -1797,8 +1896,13 @@ export default {
           }
         }
         const run = async (client) => {
-          if (descriptor.route === "resume" && typeof descriptor.sessionID === "string") {
-            const resumed = await resumeDelegatedSession({ client, sessionID: descriptor.sessionID, prompt: `<rigel-task-id>${descriptor.taskId}</rigel-task-id>\n\n${descriptor.prompt}`, background: true })
+          const resumeSessionID = descriptor.route === "resume"
+            ? (typeof descriptor.resumeSessionID === "string" && descriptor.resumeSessionID
+              ? descriptor.resumeSessionID
+              : (typeof descriptor.sessionID === "string" && descriptor.sessionID ? descriptor.sessionID : undefined))
+            : undefined
+          if (resumeSessionID) {
+            const resumed = await resumeDelegatedSession({ client, sessionID: resumeSessionID, prompt: `<rigel-task-id>${descriptor.taskId}</rigel-task-id>\n\n${descriptor.prompt}`, background: true })
             onSession(resumed.sessionID)
             return { sessionID: resumed.sessionID }
           }
@@ -2327,7 +2431,22 @@ export default {
         input: createTaskInput(categoryRoster),
         execute: async (input, toolContext) => {
           console.error(`[oh-my-rigel] Native V2 task context: name=${taskName}; setup=${Object.keys(context ?? {}).sort().join(",")}; tool=${Object.keys(toolContext ?? {}).sort().join(",")}`)
-          const routeError = taskRouteError(input)
+          // N45: `task_id` is overloaded. `cancel: true` carries a `bg_<uuid>`
+          // background task id and is left untouched; a continuation/reopen
+          // carries an OpenCode V2 session id, whose schema prefix is `ses`.
+          // A hallucinated slug (e.g. `explore_segment_uri`) would otherwise be
+          // sent to `session.prompt` and retried by the host forever.
+          let taskID = typeof input.task_id === "string" ? input.task_id.trim() : undefined
+          if (input.cancel !== true && typeof input.task_id === "string") {
+            if (!taskID) {
+              taskID = undefined
+            } else if (!taskID.startsWith("ses")) {
+              console.error(`[oh-my-rigel] Native V2 task ignored a task_id that is not a session id (expected a "ses" prefix): ${JSON.stringify(taskID)}`)
+              taskID = undefined
+            }
+          }
+          const routedInput = input.cancel === true ? input : { ...input, task_id: taskID }
+          const routeError = taskRouteError(routedInput)
           if (routeError) throw new Error(routeError)
           if (isCoordinatorAgent(input.subagent_type)) {
             throw new Error(`Cannot delegate to coordinator agent "${String(input.subagent_type).trim()}" via task. Coordinator agents (prometheus) own the orchestration loop and must not be used as subagent targets - doing so creates duplicate coordinators and conflicting team state. Select a worker agent instead.`)
@@ -2375,16 +2494,16 @@ export default {
           // Anchor a background child's continuation marker to the calling
           // session's own project, not the plugin instance's static location.
           const parentDirectory = isBackground ? await resolveCallingSessionDirectory(context, parentSessionID) : undefined
-          if (input.task_id) {
+          if (taskID) {
             if (!isBackground) {
-              const resumed = await resumeDelegatedSessionFromClients({ clients, sessionID: input.task_id, prompt, background: false, signal, abortChild: abortChildSession })
+              const resumed = await resumeDelegatedSessionFromClients({ clients, sessionID: taskID, prompt, background: false, signal, abortChild: abortChildSession })
               return taskResult(resumed)
             }
             const decision = backgroundManager.admit({
               parentSessionID,
               parentDirectory,
               route: "resume",
-              resumeSessionID: input.task_id,
+              resumeSessionID: taskID,
               // A resumed child keeps its own agent; no synthetic name is emitted.
               prompt,
               modelKey: "",

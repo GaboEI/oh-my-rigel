@@ -3975,3 +3975,117 @@ test("native runtime expands an MCP env reference the live user allowlist grants
     })
   })
 })
+
+function continuationHarness() {
+  const created = []
+  const prompts = []
+  let definition
+  const context = {
+    location: { directory: "/native-v2" },
+    agent: {
+      list: async () => ({ data: [{ id: "explore", name: "explore", mode: "subagent" }] }),
+      transform: async () => ({ dispose() {} }),
+      reload: async () => {},
+    },
+    model: { list: async () => ({ data: [{ providerID: "openai", id: "gpt-6-luna-fast", enabled: true }] }) },
+    session: {
+      hook: async () => ({ dispose() {} }),
+      create: async (input) => { created.push(input); return { data: { id: "ses_new_child" } } },
+      prompt: async (input) => {
+        prompts.push(input)
+        if (typeof input.sessionID === "string" && !input.sessionID.startsWith("ses")) {
+          throw new Error('Expected a string starting with "ses"')
+        }
+        return { data: {} }
+      },
+      get: async ({ sessionID }) => ({ data: { id: sessionID, directory: "/native-v2" } }),
+      wait: async () => {},
+      context: async () => [{ type: "assistant", content: [{ type: "text", text: "resumed result" }] }],
+    },
+    tool: { transform: async (callback) => { callback({ add: (value) => { if (value?.name === "rigel_task") definition = value } }); return { dispose() {} } } },
+  }
+  return { context, created, prompts, get definition() { return definition } }
+}
+
+test("N45 keeps a valid ses task_id continuation unchanged", async () => {
+  const harness = continuationHarness()
+  const dispose = await plugin.setup(harness.context)
+  try {
+    const result = await harness.definition.execute({ task_id: "ses_cont", prompt: "Continue." }, { sessionID: "ses_parent" })
+    expect(harness.created).toEqual([])
+    expect(harness.prompts).toHaveLength(1)
+    expect(harness.prompts[0]).toMatchObject({ sessionID: "ses_cont", resume: true })
+    expect(result.metadata).toMatchObject({ sessionID: "ses_cont" })
+  } finally {
+    await dispose()
+  }
+})
+
+test("N45 rejects a hallucinated slug task_id without prompting that id", async () => {
+  const harness = continuationHarness()
+  const dispose = await plugin.setup(harness.context)
+  try {
+    let caught
+    try {
+      await harness.definition.execute({ task_id: "explore_segment_uri", prompt: "Continue." }, { sessionID: "ses_parent" })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught.message).toContain("Must provide either category, subagent_type, or task_id")
+    expect(harness.prompts.filter((call) => call.sessionID === "explore_segment_uri")).toEqual([])
+    expect(harness.created).toEqual([])
+  } finally {
+    await dispose()
+  }
+})
+
+test("N45 drops a hallucinated slug task_id and degrades to a new named delegation", async () => {
+  const harness = continuationHarness()
+  const dispose = await plugin.setup(harness.context)
+  try {
+    const result = await harness.definition.execute(
+      { task_id: "explore_segment_uri", subagent_type: "explore", prompt: "Work." },
+      { sessionID: "ses_parent" },
+    )
+    expect(harness.created).toHaveLength(1)
+    expect(harness.created[0].agent).toBe("explore")
+    expect(harness.prompts.some((call) => call.sessionID === "explore_segment_uri")).toBe(false)
+    expect(result.metadata).toMatchObject({ sessionID: "ses_new_child", agent: "explore" })
+  } finally {
+    await dispose()
+  }
+})
+
+test("N45 background continuation prompt uses the existing session id and never creates a child", async () => {
+  const harness = continuationHarness()
+  const dispose = await plugin.setup(harness.context)
+  try {
+    const result = await harness.definition.execute(
+      { task_id: "ses_cont", prompt: "Background continue.", run_in_background: true },
+      { sessionID: "ses_parent" },
+    )
+    expect(harness.created).toEqual([])
+    expect(harness.prompts).toHaveLength(1)
+    expect(harness.prompts[0]).toMatchObject({ sessionID: "ses_cont", resume: true })
+    expect(harness.prompts[0].text).toContain("Background continue.")
+    expect(result.metadata).toMatchObject({ sessionID: "ses_cont", background: true })
+  } finally {
+    await dispose()
+  }
+})
+
+test("N45 rejects a hallucinated slug task_id on the background route before admitting it", async () => {
+  const harness = continuationHarness()
+  const dispose = await plugin.setup(harness.context)
+  try {
+    await expect(harness.definition.execute(
+      { task_id: "explore_segment_uri", prompt: "Background continue.", run_in_background: true },
+      { sessionID: "ses_parent" },
+    )).rejects.toThrow("Must provide either category, subagent_type, or task_id")
+    expect(harness.prompts).toEqual([])
+    expect(harness.created).toEqual([])
+  } finally {
+    await dispose()
+  }
+})

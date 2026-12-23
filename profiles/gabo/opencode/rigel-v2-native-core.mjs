@@ -428,6 +428,16 @@ export function backgroundHandoffPrompt({ sessionID, agent, status, result, erro
     : `(The child ${status ?? "ended"} before returning a result.)`
   // A failed handoff must name the cause; the flag-only detail left the parent
   // unable to tell a provider error from an abort.
-  const cause = status === "failed" && error ? `\nerror: ${typeof error === "string" ? error : JSON.stringify(error)}` : ""
+  const carried = error && typeof error === "object"
+    ? (typeof error.modelUnavailableText === "string" && error.modelUnavailableText.trim()
+      ? error.modelUnavailableText
+      : (typeof error.data?.modelUnavailableText === "string" && error.data.modelUnavailableText.trim()
+        ? error.data.modelUnavailableText
+        : undefined))
+    : undefined
+  // Any other error keeps its full shape: `name`, `message` and `code` all
+  // survive so the parent can tell a provider error from an abort.
+  const errorText = carried ?? (typeof error === "string" ? error : JSON.stringify(error))
+  const cause = status === "failed" && error ? `\nerror: ${errorText}` : ""
   return `<rigel-native-background-result>\nagent: ${agentLabel}\nsessionID: ${sessionID}\nstatus: ${status ?? "unknown"}${cause}\n${detail}\n</rigel-native-background-result>`
 }

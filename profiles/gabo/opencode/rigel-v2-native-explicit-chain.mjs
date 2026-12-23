@@ -25,6 +25,7 @@
 import { AGENT_MODEL_CHAINS, categoryChain, isModelAvailable, parseModel, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
 import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
 import { allowedProvidersBlockedError, isProviderAllowed } from "./rigel-v2-native-allowed-providers.mjs"
+import { attachModelUnavailableDiagnostic, describePinnedModelUnavailable } from "./rigel-v2-native-model-error-text.mjs"
 import { normalizeUserChain, normalizeUserChainEntry } from "./rigel-v2-native-categories.mjs"
 
 /** Drop excluded rungs and providers outside an allow-list from a normalized chain. */
@@ -284,13 +285,6 @@ function formatDefaultRoute(route) {
   return undefined
 }
 
-function withDefaultRoute(message, defaultRoute) {
-  const route = formatDefaultRoute(defaultRoute)
-  return route
-    ? `${message} The child would otherwise start on the default route ${route}.`
-    : `${message} The child would otherwise start on the default route.`
-}
-
 function parseExplicitDelegationPin(pin) {
   if (typeof pin === "string") {
     const trimmed = pin.trim()
@@ -325,7 +319,7 @@ function pinDisplay(pin) {
  * a built-in agent carrying a call-site pin is `agent_with_model`. Custom agents
  * are allowed a call-site pin. Never falls through silently to the next model.
  */
-export function resolveExplicitPinForDelegation({ pin, availableModels, excludeModels, defaultRoute, agent, builtin, allowedProviders } = {}) {
+export function resolveExplicitPinForDelegation({ pin, availableModels, excludeModels, defaultRoute, agent, builtin, allowedProviders, configKey, target } = {}) {
   const display = pinDisplay(pin)
   if (display === "") {
     return {
@@ -351,30 +345,32 @@ export function resolveExplicitPinForDelegation({ pin, availableModels, excludeM
       message: `The task model pin "${display}" is malformed: use provider/model with an optional variant suffix.`,
     }
   }
+  const pinDiagnostic = () => describePinnedModelUnavailable({
+    target: target ?? `agent:${agent?.id ?? agent?.name ?? "custom"}`,
+    model: display,
+    availableModels,
+    excludeModels,
+    allowedProviders,
+    configKey,
+    defaultRoute,
+  })
+  const pinFailure = () => {
+    const diagnostic = pinDiagnostic()
+    return attachModelUnavailableDiagnostic({
+      kind: "error",
+      code: "model_unavailable",
+      message: diagnostic.text,
+    }, diagnostic)
+  }
   const selector = `${parsed.providerID}/${parsed.id}`
   if (allowedProviders !== undefined && !isProviderAllowed(parsed.providerID, allowedProviders)) {
-    const error = allowedProvidersBlockedError({ provider: parsed.providerID, model: parsed.id, allowedProviders })
-    return { kind: "error", code: error.code, message: error.message }
+    return pinFailure()
   }
   if (Array.isArray(excludeModels) && excludeModels.length > 0 && isExcludedModel(selector, excludeModels)) {
-    return {
-      kind: "error",
-      code: "model_unavailable",
-      message: withDefaultRoute(
-        `The task model pin "${display}" resolves to ${selector}, which exclude_models in omo.json keeps out.`,
-        defaultRoute,
-      ),
-    }
+    return pinFailure()
   }
   if (!Array.isArray(availableModels) || !isModelAvailable(selector, availableModels)) {
-    return {
-      kind: "error",
-      code: "model_unavailable",
-      message: withDefaultRoute(
-        `The task model pin "${display}" did not resolve to a model in the live registry.`,
-        defaultRoute,
-      ),
-    }
+    return pinFailure()
   }
   return {
     kind: "resolved",

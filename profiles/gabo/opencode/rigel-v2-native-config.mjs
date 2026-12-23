@@ -33,6 +33,7 @@ import { fileURLToPath } from "node:url"
 
 import { quarantineNativeGates } from "./rigel-v2-native-goal-quarantine.mjs"
 import { ALLOWED_PROVIDERS_PATH, normalizeAllowedProviders } from "./rigel-v2-native-allowed-providers.mjs"
+import { normalizeAgentOverrideKey } from "./rigel-v2-native-explicit-chain.mjs"
 import { projectOpenclawEndpointIdentities } from "./rigel-v2-native-openclaw-identity.mjs"
 import { normalizeOpenclawConfig } from "./rigel-v2-native-openclaw-core.mjs"
 import { resolveManifestProfileName, resolveProfileContext, resolveProfileName } from "./rigel-v2-native-profile.mjs"
@@ -1712,6 +1713,33 @@ export function readAgentOverridesFromConfig(agents) {
 }
 
 /**
+ * Capture the diagnostic identity of each authored `agents.<key>` entry BEFORE
+ * `readAgentOverridesFromConfig` materializes `models` into `model` +
+ * `fallback_models`: the exact key the user wrote and the field that carried
+ * the declared chain. Keyed by canonical agent id (the same rule
+ * `agentOverrideFor` matches with), so the runtime can quote the authored path
+ * in model-unavailable diagnostics. Entries with no declared model source are
+ * skipped; the input is never mutated.
+ */
+function readDeclaredAgentConfigKeys(agents) {
+  if (!isPlainRecord(agents)) return {}
+  const keys = {}
+  for (const [id, value] of Object.entries(agents)) {
+    if (!isPlainRecord(value)) continue
+    const canonical = normalizeAgentOverrideKey(id)
+    if (!canonical) continue
+    const field = Array.isArray(value.models) && value.models.length > 0
+      ? "models"
+      : (typeof value.model === "string" && value.model.trim()
+        ? "model"
+        : (Array.isArray(value.fallback_models) && value.fallback_models.length > 0 ? "fallback_models" : undefined))
+    if (!field) continue
+    keys[canonical] = { key: id, field }
+  }
+  return keys
+}
+
+/**
  * Read the per-agent overrides from the LIVE OmO config the host environment
  * resolves: the user `~/.omo/omo.jsonc`, through the SAME authority the manifest
  * generator uses, so the live view and the baked manifest agree on shape. V2's
@@ -1763,6 +1791,7 @@ export function readLiveAgentOverridesSource(options = {}) {
     state: "loaded",
     path: userPath,
     overrides: readAgentOverridesFromConfig(view?.agents),
+    agentConfigKeys: readDeclaredAgentConfigKeys(view?.agents),
     categories: view?.categories,
     models_distribution: view?.models_distribution === "round_robin" ? "round_robin" : "sequential",
   }

@@ -383,3 +383,47 @@ describe("backgroundHandoffPrompt", () => {
     expect(text).not.toContain("error:")
   })
 })
+
+test("N19 backgroundHandoffPrompt preserves a carried model-unavailable message instead of stringifying the error object", () => {
+  const text = backgroundHandoffPrompt({
+    sessionID: "ses_c",
+    agent: "Explore",
+    status: "failed",
+    error: {
+      name: "Error",
+      message: "model unavailable",
+      modelUnavailableText: 'Category "quick" has no usable model: task.allowedProviders blocks it. No child was spawned.',
+    },
+  })
+  expect(text).toContain('error: Category "quick" has no usable model')
+  expect(text).toContain("No child was spawned.")
+  expect(text).not.toContain('{"name":"Error"')
+})
+
+test("N19 backgroundHandoffPrompt keeps name, message and code for an error without diagnostics", () => {
+  const text = backgroundHandoffPrompt({
+    sessionID: "ses_c",
+    agent: "Explore",
+    status: "failed",
+    error: { name: "ProviderError", message: "boom", code: "E_MODEL" },
+  })
+  expect(text).toContain("error: ")
+  expect(text).toContain("ProviderError")
+  expect(text).toContain("boom")
+  expect(text).toContain("E_MODEL")
+})
+
+test("N19 backgroundHandoffPrompt uses a carried data.modelUnavailableText diagnostic", () => {
+  const text = backgroundHandoffPrompt({
+    sessionID: "ses_c",
+    agent: "Explore",
+    status: "failed",
+    error: {
+      name: "ProviderError",
+      message: "boom",
+      data: { modelUnavailableText: 'Agent "x" has no usable model. No child was spawned.' },
+    },
+  })
+  expect(text).toContain('Agent "x" has no usable model.')
+  expect(text).not.toContain("boom")
+})
