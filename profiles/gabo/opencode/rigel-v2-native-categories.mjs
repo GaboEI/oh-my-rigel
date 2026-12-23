@@ -5,13 +5,15 @@
  * This module deliberately does not import the V1 delegate-task runtime: it
  * resolves the currently available V2 models and produces a V2 ModelRef.
  *
- * The canonical fallback chain (ported in `rigel-v2-native-model-chains.mjs`)
- * is the source of truth for which model a category runs on. The manifest still
- * owns the description/guidance/prompt text and the primary lane used as a
- * fallback when a chain is somehow absent.
+ * An explicit user category (`model`/`models` in `omo.jsonc`) uses ONLY the
+ * user's ordered chain, filtered by `task.allowedProviders`, `exclude_models`
+ * and the live inventory. The canonical chain
+ * (`rigel-v2-native-model-chains.mjs`) applies only to non-explicit categories.
  */
 import manifest from "./rigel-v2-category-manifest.mjs"
 import { categoryChain, resolveFallbackModel } from "./rigel-v2-native-model-chains.mjs"
+import { isExcludedModel } from "./rigel-v2-native-excluded-models.mjs"
+import { allowedProvidersBlockedError, isModelProviderAllowed, isProviderAllowed } from "./rigel-v2-native-allowed-providers.mjs"
 
 function dataOf(response) {
   return Array.isArray(response) ? response : (response?.data ?? [])
@@ -111,13 +113,50 @@ export function availableCategoryNames(userCategories) {
   return Object.keys(mergeCategories(userCategories)).sort()
 }
 
-function manifestLane(config, available) {
+function manifestLane(config, available, allowedProviders) {
   const configured = parseModel(config.model)
-  if (!configured) return undefined
+  if (!configured || !isModelProviderAllowed(configured, allowedProviders)) return undefined
   const row = findAvailable(configured, available)
-  if (!row) return undefined
-  const selected = parseModel(modelKey(row))
-  return selected ? { ...selected, ...(config.variant ? { variant: config.variant } : {}) } : undefined
+  const selected = row ? parseModel(modelKey(row)) : undefined
+  return selected && isModelProviderAllowed(selected, allowedProviders)
+    ? { ...selected, ...(config.variant ? { variant: config.variant } : {}) }
+    : undefined
+}
+
+function filterChainRungs(chain, excludeModels, allowedProviders) {
+  if (!Array.isArray(chain)) return chain
+  const excluded = Array.isArray(excludeModels) && excludeModels.length > 0
+  const restricted = allowedProviders !== undefined
+  if (!excluded && !restricted) return chain
+  return chain.flatMap((rung) => {
+    if (!rung || typeof rung.model !== "string") return restricted ? [] : [rung]
+    const providers = Array.isArray(rung.providers) ? rung.providers : []
+    if (providers.length === 0) return restricted || isExcludedModel(rung.model, excludeModels) ? [] : [rung]
+    const allowed = providers
+      .filter((id) => !excluded || !isExcludedModel(`${id}/${rung.model}`, excludeModels))
+      .filter((id) => !restricted || isProviderAllowed(id, allowedProviders))
+    return allowed.length === 0 ? [] : [allowed.length === providers.length ? rung : { ...rung, providers: allowed }]
+  })
+}
+
+function mergeChainRungs(primary, secondary) {
+  const seen = new Set()
+  return [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(secondary) ? secondary : [])].filter((rung) => {
+    if (!rung) return false
+    const providers = Array.isArray(rung.providers) ? rung.providers.map((id) => String(id).trim().toLowerCase()).sort().join("|") : ""
+    const key = `${providers}::${String(rung.model ?? "").trim().toLowerCase()}::${rung.variant ?? ""}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function firstBlockedTarget(chain, explicitModel) {
+  const rung = Array.isArray(chain) ? chain[0] : undefined
+  const parsed = rung ? undefined : parseModel(explicitModel)
+  const provider = rung ? rung.providers?.[0] : parsed?.providerID
+  const model = rung ? rung.model : (parsed?.id ?? explicitModel)
+  return provider ? { provider, model } : { model }
 }
 
 export async function resolveCategory(client, location, categoryName, options = {}) {
@@ -133,6 +172,8 @@ export async function resolveCategory(client, location, categoryName, options = 
   }
   const available = await listV2Models(client, location)
   const userConfig = userCategories && typeof userCategories === "object" ? userCategories[name] : undefined
+  const allowedProviders = options?.allowedProviders
+  const excludeModels = options?.excludeModels
   // Upstream 5a9bb74a4: an EXPLICIT user model suppresses the built-in canonical
   // chain entirely. A user `models` chain or a single `model` is the only
   // selection; when there is none, the built-in chain stays the source of truth.
@@ -141,20 +182,28 @@ export async function resolveCategory(client, location, categoryName, options = 
   const userChain = Array.isArray(userConfig?.models) && userConfig.models.length > 0
     ? userConfig.models.map((entry) => normalizeUserChainEntry(entry)).filter(Boolean)
     : undefined
-  const fallbackChain = normalizeUserChain(userConfig?.fallback_models)
-  const explicitModel = typeof userConfig?.model === "string" && userConfig.model.trim()
-    ? userConfig.model.trim()
-    : undefined
-  const explicit = Boolean(explicitModel || (userChain && userChain.length > 0))
+  const fallbackModels = normalizeUserChain(userConfig?.fallback_models)
+  const fallbackChain = filterChainRungs(userChain ? mergeChainRungs(userChain, fallbackModels) : fallbackModels, excludeModels, allowedProviders)
+  const explicitModel = typeof userConfig?.model === "string" && userConfig.model.trim() ? userConfig.model.trim() : undefined
+  const explicit = Boolean(explicitModel || userChain?.length > 0)
   let selected
   if (explicit) {
     // The user's own model(s) are the ONLY selection; the built-in chain is never
-    // consulted. A reachable `models` chain wins over a single `model`.
-    selected = userChain && userChain.length > 0
-      ? resolveFallbackModel({ chain: userChain, availableModels: available })
-      : manifestLane({ model: explicitModel, variant: userConfig?.variant }, available)
+    // consulted. Filtering happens BEFORE walking so disallowed rungs cannot rotate.
+    const permittedUserChain = userChain ? filterChainRungs(userChain, excludeModels, allowedProviders) : undefined
+    const singleRung = explicitModel ? normalizeUserChainEntry(explicitModel) : undefined
+    const permittedSingle = singleRung ? filterChainRungs([{ ...singleRung, ...(userConfig?.variant ? { variant: userConfig.variant } : {}) }], excludeModels, allowedProviders) : undefined
+    selected = permittedUserChain?.length > 0
+      ? resolveFallbackModel({ chain: permittedUserChain, availableModels: available, excludeModels, allowedProviders })
+      : (userChain ? undefined : manifestLane({ model: explicitModel, variant: userConfig?.variant }, available, allowedProviders))
     if (!selected) {
       const requested = userChain?.map((entry) => entry.model).filter(Boolean).join(", ") || explicitModel
+      const declaredRungs = userChain ?? (singleRung ? [singleRung] : [])
+      const permittedRungs = userChain ? permittedUserChain : permittedSingle
+      if (declaredRungs.length > 0 && permittedRungs?.length === 0) {
+        if (allowedProviders !== undefined) throw allowedProvidersBlockedError({ ...firstBlockedTarget(declaredRungs, explicitModel), allowedProviders })
+        throw Object.assign(new Error(`Category "${name}" declared model(s) (${requested}) are all excluded by exclude_models.`), { code: "model_unavailable" })
+      }
       throw new Error(`Category "${name}" was pinned to the user model(s) (${requested}), none of which is available in this OpenCode V2 location. Available models: ${available.map(modelKey).filter(Boolean).sort().join(", ")}`)
     }
   } else {
@@ -166,8 +215,8 @@ export async function resolveCategory(client, location, categoryName, options = 
     // manifest lane.
     const chain = categoryChain(name)
     selected = Array.isArray(chain) && chain.length > 0
-      ? resolveFallbackModel({ chain, availableModels: available })
-      : manifestLane(config, available)
+      ? resolveFallbackModel({ chain, availableModels: available, excludeModels, allowedProviders })
+      : manifestLane(config, available, allowedProviders)
     if (!selected) {
       const visible = available.map(modelKey).filter(Boolean).sort()
       const required = Array.isArray(chain) && chain.length > 0

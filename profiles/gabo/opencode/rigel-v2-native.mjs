@@ -485,6 +485,29 @@ function modelSelector(value) {
   return parsed?.id ?? key
 }
 
+/** Convert a resolved model ref into a chain rung for `resolveFallbackModel`. */
+function rungFromResolvedModel(model) {
+  if (!model || typeof model !== "object") return undefined
+  const providerID = model.providerID ?? model.provider
+  const id = model.id ?? model.modelID
+  if (typeof id !== "string" || !id) return undefined
+  return {
+    providers: typeof providerID === "string" && providerID ? [providerID] : [],
+    model: id,
+    ...(typeof model.variant === "string" && model.variant ? { variant: model.variant } : {}),
+  }
+}
+
+/** Whether a chain rung already represents the resolved model head. */
+function rungMatchesResolvedModel(rung, model) {
+  if (!rung || typeof rung.model !== "string" || !model || typeof model !== "object") return false
+  const id = model.id ?? model.modelID
+  if (typeof id !== "string" || rung.model !== id) return false
+  const providers = Array.isArray(rung.providers) ? rung.providers : []
+  const providerID = model.providerID ?? model.provider
+  return providers.length === 0 || typeof providerID !== "string" || providers.includes(providerID)
+}
+
 function isModelExcluded(value, excludeModels) {
   return Array.isArray(excludeModels) && excludeModels.length > 0 && isExcludedModel(modelSelector(value), excludeModels)
 }
@@ -1120,16 +1143,16 @@ export default {
         }
       }
       const effectiveConfig = effectiveUserCategories && typeof effectiveUserCategories === "object" ? effectiveUserCategories[name] : undefined
-      if (pin !== undefined && !hasModels && fallbacks.length > 0 && isExcludedModel(modelSelector(pin), excludeModels)) {
+      if (pin !== undefined && !hasModels && fallbacks.length > 0 && (isExcludedModel(modelSelector(pin), excludeModels) || !isModelProviderAllowed(pin, allowedProviders))) {
         const transformed = {
           ...(effectiveUserCategories && typeof effectiveUserCategories === "object" ? effectiveUserCategories : {}),
           [name]: { ...effectiveConfig, model: undefined, models: fallbacks },
         }
-        const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: transformed })
-        return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels) }
+        const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: transformed, allowedProviders, excludeModels })
+        return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels, allowedProviders) }
       }
-      const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: effectiveUserCategories })
-      return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels) }
+      const resolved = await resolveCategoryFromClients(active, location, categoryName, { userCategories: effectiveUserCategories, allowedProviders, excludeModels })
+      return { ...resolved, fallbackChain: filterExcludedModelRungs(resolved.fallbackChain, excludeModels, allowedProviders) }
     }
     // The model a DELEGATED CHILD starts on. A category delegation uses the
     // category's already inventory-resolved model. A named-agent delegation walks
@@ -1167,6 +1190,29 @@ export default {
           throw error
         }
         return pin.model
+      }
+      if (category?.explicit === true) {
+        // Explicit category: walk ONLY the user's declared chain (already
+        // filtered by allowedProviders/exclude_models), with the resolved head
+        // as its first rung. Never fall back to the canonical category chain or
+        // to the agent chain.
+        const availableModels = await readAvailableModels()
+        const declared = Array.isArray(category.fallbackChain) ? category.fallbackChain : []
+        const headRung = rungFromResolvedModel(category.model)
+        const chain = headRung && !declared.some((rung) => rungMatchesResolvedModel(rung, category.model))
+          ? [headRung, ...declared]
+          : declared
+        const next = resolveFallbackModel({ chain, availableModels, currentModel: category.model, excludeModels, allowedProviders, distribution, target })
+        if (next) return next
+        const allowedChain = filterExcludedModelRungs(chain, excludeModels, allowedProviders)
+        const provider = providerOfModel(category.model)
+        const model = modelIdOf(category.model)
+        if (allowedProviders !== undefined && allowedChain.length === 0) {
+          throw allowedProvidersBlockedError({ ...(provider && model ? { provider, model } : {}), allowedProviders })
+        }
+        const error = new Error(`Category "${category.name}" has no reachable model in its declared chain.`)
+        error.code = "model_unavailable"
+        throw error
       }
       if (category?.model) {
         if (isModelProviderAllowed(category.model, allowedProviders) && !isModelExcluded(category.model, excludeModels)) return category.model
