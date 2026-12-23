@@ -220,4 +220,274 @@ describe("Rigel native V2 rules injector", () => {
     expect(await rules.after(readEvent("src/subject.ts", "ses_rehydrate"))).toBe(false)
     expect(transcriptReads).toBe(2)
   })
+
+  test("#given patch metadata with added, modified, and deleted files #when after runs #then only live target rules are injected once", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "added.md"), "---\nglobs: 'src/added.ts'\n---\nADDED_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "modified.md"), "---\nglobs: 'src/modified.ts'\n---\nMODIFIED_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "deleted.md"), "---\nglobs: 'src/deleted.ts'\n---\nDELETED_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_metadata",
+      input: { patchText: "*** Begin Patch\n*** Add File: src/added.ts\n+added\n*** Update File: src/modified.ts\n+modified\n*** Delete File: src/deleted.ts\n*** End Patch" },
+      result: {
+        output: "patch output",
+        content: "patch output",
+        metadata: {
+          files: [
+            { file: "src/added.ts", status: "added", patch: "..." },
+            { file: "src/modified.ts", status: "modified", patch: "..." },
+            { file: "src/deleted.ts", status: "deleted", patch: "..." },
+          ],
+        },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(true)
+
+    const content = String(input.result.content)
+    expect(content.split("ADDED_RULE").length - 1).toBe(1)
+    expect(content.split("MODIFIED_RULE").length - 1).toBe(1)
+    expect(content).not.toContain("DELETED_RULE")
+  })
+
+  test("#given patch input without metadata #when patchText adds, moves, and deletes files #then only added and moved destination rules inject", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "added.md"), "---\nglobs: 'src/added.ts'\n---\nADDED_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "origin.md"), "---\nglobs: 'src/origin.ts'\n---\nORIGIN_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "destination.md"), "---\nglobs: 'src/destination.ts'\n---\nDESTINATION_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "deleted.md"), "---\nglobs: 'src/deleted.ts'\n---\nDELETED_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_text",
+      input: {
+        patchText: [
+          "*** Begin Patch",
+          "*** Add File: src/added.ts",
+          "+added",
+          "*** Update File: src/origin.ts",
+          "*** Move to: src/destination.ts",
+          "@@",
+          "-origin",
+          "+destination",
+          "*** Delete File: src/deleted.ts",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      result: { output: "patch output", content: "patch output", metadata: {} },
+    }
+
+    expect(await rules.after(input)).toBe(true)
+
+    const content = String(input.result.content)
+    expect(content.split("ADDED_RULE").length - 1).toBe(1)
+    expect(content.split("DESTINATION_RULE").length - 1).toBe(1)
+    expect(content).not.toContain("ORIGIN_RULE")
+    expect(content).not.toContain("DELETED_RULE")
+  })
+
+  test("#given conflicting patch metadata and patchText #when after runs #then metadata targets win", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "metadata.md"), "---\nglobs: 'src/metadata.ts'\n---\nMETADATA_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "text.md"), "---\nglobs: 'src/text.ts'\n---\nPATCH_TEXT_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_precedence",
+      input: { patchText: "*** Begin Patch\n*** Add File: src/text.ts\n+text\n*** End Patch" },
+      result: {
+        output: "patch output",
+        content: "patch output",
+        metadata: { files: [{ file: "src/metadata.ts", status: "modified", patch: "..." }] },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(true)
+
+    const content = String(input.result.content)
+    expect(content.split("METADATA_RULE").length - 1).toBe(1)
+    expect(content).not.toContain("PATCH_TEXT_RULE")
+  })
+
+  test("#given patch metadata whose only targets are deletions #when patchText names a live file #then nothing falls back and nothing is injected", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "removed.md"), "---\nglobs: 'src/removed.ts'\n---\nREMOVED_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "fallback.md"), "---\nglobs: 'src/fallback.ts'\n---\nFALLBACK_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_deleted_only",
+      input: { patchText: "*** Begin Patch\n*** Add File: src/fallback.ts\n+fallback\n*** End Patch" },
+      result: {
+        output: "patch output",
+        content: "patch output",
+        metadata: {
+          files: [
+            { file: "src/removed.ts", status: "deleted", patch: "..." },
+            { file: "src/removed.ts", type: "delete", patch: "..." },
+          ],
+        },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(false)
+    expect(input.result.content).toBe("patch output")
+  })
+
+  test("#given one patch touching two files that share a rule #when after runs #then the shared rule is injected once", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "shared.md"), "---\nglobs: 'src/*.ts'\n---\nSHARED_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_shared_once",
+      input: { patchText: "*** Begin Patch\n*** Update File: src/a.ts\n+a\n*** Update File: src/b.ts\n+b\n*** End Patch" },
+      result: {
+        output: "first output",
+        content: "first output",
+        metadata: {
+          files: [
+            { file: "src/a.ts", status: "modified", patch: "..." },
+            { file: "src/b.ts", status: "modified", patch: "..." },
+          ],
+        },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(true)
+    expect(String(input.result.content).split("SHARED_RULE").length - 1).toBe(1)
+  })
+
+  test("#given a session that already injected a shared rule #when a second patch touches the same file #then the rule is not repeated and the result is unchanged", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "shared.md"), "---\nglobs: 'src/*.ts'\n---\nSHARED_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const first = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_dedup",
+      input: { patchText: "*** Begin Patch\n*** Update File: src/a.ts\n+a\n*** End Patch" },
+      result: {
+        output: "first output",
+        content: "first output",
+        metadata: { files: [{ file: "src/a.ts", status: "modified", patch: "..." }] },
+      },
+    }
+    expect(await rules.after(first)).toBe(true)
+    expect(String(first.result.content).split("SHARED_RULE").length - 1).toBe(1)
+
+    const second = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_dedup",
+      input: { patchText: "*** Begin Patch\n*** Update File: src/a.ts\n+a\n*** End Patch" },
+      result: {
+        output: "second output",
+        content: "second output",
+        metadata: { files: [{ file: "src/a.ts", status: "modified", patch: "..." }] },
+      },
+    }
+
+    expect(await rules.after(second)).toBe(false)
+    expect(second.result.content).toBe("second output")
+  })
+
+  test("#given a patch event that is not completed #when after runs #then it returns false without mutating the result", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "always.md"), "---\nalwaysApply: true\n---\nALWAYS_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "error",
+      tool: "patch",
+      sessionID: "ses_patch_status",
+      input: { patchText: "*** Begin Patch\n*** Add File: src/status.ts\n+x\n*** End Patch" },
+      result: {
+        output: "failed output",
+        content: "failed output",
+        metadata: { files: [{ file: "src/status.ts", status: "added", patch: "..." }] },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(false)
+    expect(input.result.content).toBe("failed output")
+  })
+
+  test("#given a patch event without a session id #when after runs #then it returns false without mutating the result", async () => {
+    const root = fixture()
+    fs.writeFileSync(path.join(root, ".omo", "rules", "always.md"), "---\nalwaysApply: true\n---\nALWAYS_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      input: { patchText: "*** Begin Patch\n*** Add File: src/session.ts\n+x\n*** End Patch" },
+      result: {
+        output: "no session output",
+        content: "no session output",
+        metadata: { files: [{ file: "src/session.ts", status: "added", patch: "..." }] },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(false)
+    expect(input.result.content).toBe("no session output")
+  })
+
+  test("#given a rule created while transcript hydration is pending #when a read event runs #then rules discovered before hydration are kept", async () => {
+    const root = fixture()
+    const rules = createNativeRulesInjector({
+      directory: root,
+      home: path.join(root, "home"),
+      getSessionMessages: async () => {
+        fs.writeFileSync(path.join(root, ".omo", "rules", "created-during-hydration.md"), "---\nalwaysApply: true\n---\nORDERING_RULE\n")
+        return []
+      },
+    })
+    const input = readEvent("src/subject.ts", "ses_ordering")
+
+    expect(await rules.after(input)).toBe(false)
+    expect(input.result.content).toBe("read output")
+  })
+
+  test("#given one patch touching a far and a near target listed far first #when after runs #then rules append once ordered by distance", async () => {
+    const root = fixture()
+    fs.mkdirSync(path.join(root, "a", "b", ".omo", "rules"), { recursive: true })
+    fs.mkdirSync(path.join(root, "far"), { recursive: true })
+    fs.writeFileSync(path.join(root, "a", "b", "near.ts"), "export const near = 1\n")
+    fs.writeFileSync(path.join(root, "far", "far.ts"), "export const far = 1\n")
+    fs.writeFileSync(path.join(root, "a", "b", ".omo", "rules", "near.md"), "---\nglobs: 'a/b/near.ts'\n---\nNEAR_RULE\n")
+    fs.writeFileSync(path.join(root, ".omo", "rules", "far.md"), "---\nglobs: 'far/far.ts'\n---\nFAR_RULE\n")
+    const rules = createNativeRulesInjector({ directory: root, home: path.join(root, "home") })
+    const input = {
+      status: "completed",
+      tool: "patch",
+      sessionID: "ses_patch_order",
+      input: {
+        patchText: "*** Begin Patch\n*** Update File: far/far.ts\n+far\n*** Update File: a/b/near.ts\n+near\n*** End Patch",
+      },
+      result: {
+        output: "patch output",
+        content: [],
+        metadata: {
+          files: [
+            { file: "far/far.ts", status: "modified", patch: "..." },
+            { file: "a/b/near.ts", status: "modified", patch: "..." },
+          ],
+        },
+      },
+    }
+
+    expect(await rules.after(input)).toBe(true)
+
+    expect(input.result.content).toHaveLength(1)
+    const combined = String(input.result.content[0]?.text)
+    expect(combined).toContain("NEAR_RULE")
+    expect(combined).toContain("FAR_RULE")
+    expect(combined.indexOf("NEAR_RULE")).toBeLessThan(combined.indexOf("FAR_RULE"))
+  })
 })

@@ -39,7 +39,7 @@ export const SOURCE_PRIORITY = new Map([
 export const SINGLE_FILE_MATCH_REASON = "copilot-instructions (always apply)"
 export const ALWAYS_APPLY_MATCH_REASON = "alwaysApply"
 
-const TRACKED_TOOLS = new Set(["read", "write", "edit", "multiedit"])
+const TRACKED_TOOLS = new Set(["read", "write", "edit", "multiedit", "patch"])
 const CHARS_PER_TOKEN_ESTIMATE = 4
 export const DEFAULT_TARGET_MAX_TOKENS = 50_000
 export const PRESERVE_HEADER_LINES = 3
@@ -647,13 +647,76 @@ function collectHydratedRelativePaths(messages) {
 // Injector
 // ---------------------------------------------------------------------------
 
-function requestedFile(event, workspace) {
+function requestedFiles(event, workspace) {
+  if (String(event?.tool ?? "").toLowerCase() === "patch") {
+    const files = event?.result?.metadata?.files
+    if (Array.isArray(files)) {
+      const targets = []
+      const seen = new Set()
+      for (const entry of files) {
+        if (!entry || typeof entry !== "object" || typeof entry.file !== "string") continue
+        const status = typeof entry.status === "string" ? entry.status.toLowerCase() : ""
+        const type = typeof entry.type === "string" ? entry.type.toLowerCase() : ""
+        if (status === "deleted" || type === "delete") continue
+        const candidate = entry.file.trim()
+        if (candidate.length === 0) continue
+        const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(workspace, candidate)
+        if (seen.has(resolved)) continue
+        seen.add(resolved)
+        targets.push(resolved)
+      }
+      return targets
+    }
+
+    const input = event?.input
+    const patchText =
+      typeof input?.patchText === "string"
+        ? input.patchText
+        : typeof input?.input === "string"
+          ? input.input
+          : typeof input?.patch === "string"
+            ? input.patch
+            : undefined
+    if (patchText === undefined) return []
+
+    const sections = []
+    let currentUpdate
+    for (const line of patchText.split(/\r?\n/)) {
+      if (line.startsWith("*** Add File: ")) {
+        currentUpdate = undefined
+        sections.push({ path: line.slice("*** Add File: ".length) })
+      } else if (line.startsWith("*** Update File: ")) {
+        currentUpdate = { path: line.slice("*** Update File: ".length) }
+        sections.push(currentUpdate)
+      } else if (line.startsWith("*** Delete File: ")) {
+        currentUpdate = undefined
+      } else if (line.startsWith("*** Move to: ") && currentUpdate !== undefined) {
+        currentUpdate.path = line.slice("*** Move to: ".length)
+      }
+    }
+    const targets = []
+    const seen = new Set()
+    for (const section of sections) {
+      const candidate = section.path.trim()
+      if (candidate.length === 0) continue
+      const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(workspace, candidate)
+      if (seen.has(resolved)) continue
+      seen.add(resolved)
+      targets.push(resolved)
+    }
+    return targets
+  }
+
   const args = event?.input ?? event?.args ?? {}
   const candidate = args.path ?? args.filePath ?? args.file ?? args.filename
-  if (typeof candidate === "string" && candidate.trim()) return path.isAbsolute(candidate) ? candidate : path.resolve(workspace, candidate)
+  if (typeof candidate === "string" && candidate.trim()) {
+    return [path.isAbsolute(candidate) ? candidate : path.resolve(workspace, candidate)]
+  }
   const metadataPath = event?.result?.metadata?.filePath
-  if (typeof metadataPath === "string" && metadataPath.trim()) return path.isAbsolute(metadataPath) ? metadataPath : path.resolve(workspace, metadataPath)
-  return undefined
+  if (typeof metadataPath === "string" && metadataPath.trim()) {
+    return [path.isAbsolute(metadataPath) ? metadataPath : path.resolve(workspace, metadataPath)]
+  }
+  return []
 }
 
 function appendToResult(result, content) {
@@ -726,37 +789,44 @@ export function createNativeRulesInjector({ directory, home = os.homedir(), skip
   return {
     async after(event) {
       if (event?.status !== "completed") return false
-      if (!TRACKED_TOOLS.has(String(event.tool ?? "").toLowerCase())) return false
+      const tool = String(event?.tool ?? "").toLowerCase()
+      if (!TRACKED_TOOLS.has(tool)) return false
       if (typeof event.sessionID !== "string" || event.sessionID.length === 0) return false
-      const target = requestedFile(event, workspace)
-      if (!target) return false
+      const requested = requestedFiles(event, workspace)
+      const targets = tool === "patch" ? requested : requested.slice(0, 1)
+      if (targets.length === 0) return false
 
-      const { projectRoot, effectiveRoot, candidates } = collectCandidates(target)
-      const matchRoot = projectRoot ?? effectiveRoot
+      const discoveries = targets.map((target) => {
+        const { projectRoot, effectiveRoot, candidates } = collectCandidates(target)
+        return { target, matchRoot: projectRoot ?? effectiveRoot, candidates }
+      })
+
       const state = sessionState(event.sessionID)
       const hydrated = await ensureHydrated(event.sessionID)
       const injected = []
 
-      for (const candidate of candidates) {
-        if (state.realPaths.has(candidate.realPath)) continue
-        let raw
-        try {
-          raw = fs.readFileSync(candidate.path, "utf8")
-        } catch {
-          continue
+      for (const { target, matchRoot, candidates } of discoveries) {
+        for (const candidate of candidates) {
+          if (state.realPaths.has(candidate.realPath)) continue
+          let raw
+          try {
+            raw = fs.readFileSync(candidate.path, "utf8")
+          } catch {
+            continue
+          }
+          const { metadata, body } = parseRuleFrontmatter(raw)
+          const reason = candidate.isSingleFile ? SINGLE_FILE_MATCH_REASON : matchRuleReason(metadata, target, matchRoot)
+          if (!reason) continue
+          const hash = contentHash(body)
+          if (state.contentHashes.has(hash)) continue
+          state.realPaths.add(candidate.realPath)
+          state.contentHashes.add(hash)
+          // Transcript hydration: a rule whose marker is already present in the
+          // conversation must not be emitted again even when the in-memory cache
+          // was lost. Mark it seen and skip the append.
+          if (hydrated.has(candidate.relativePath)) continue
+          injected.push({ relativePath: candidate.relativePath, body, reason, distance: candidate.distance })
         }
-        const { metadata, body } = parseRuleFrontmatter(raw)
-        const reason = candidate.isSingleFile ? SINGLE_FILE_MATCH_REASON : matchRuleReason(metadata, target, matchRoot)
-        if (!reason) continue
-        const hash = contentHash(body)
-        if (state.contentHashes.has(hash)) continue
-        state.realPaths.add(candidate.realPath)
-        state.contentHashes.add(hash)
-        // Transcript hydration: a rule whose marker is already present in the
-        // conversation must not be emitted again even when the in-memory cache
-        // was lost. Mark it seen and skip the append.
-        if (hydrated.has(candidate.relativePath)) continue
-        injected.push({ relativePath: candidate.relativePath, body, reason, distance: candidate.distance })
       }
 
       if (injected.length === 0) return false
