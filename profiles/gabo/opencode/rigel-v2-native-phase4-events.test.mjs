@@ -64,3 +64,27 @@ test("idle gate normalizes idle edges and keeps the 500ms dedupe secondary to th
   const afterActivity = gate.accept({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } })
   expect(afterActivity).toEqual({ type: "session.idle", sessionID: "ses_1" })
 })
+
+test("session.execution.failed token-limit errors request compaction like session.error", async () => {
+  const compacted = []
+  const recovery = createNativeContextLimitRecovery({ session: { compact: async (input) => { compacted.push(input) } }, log: () => {} })
+
+  await recovery.handle({ type: "session.error", sessionID: "ses_error", error: { message: "prompt is too long for this context length" } })
+  await recovery.handle({ type: "session.execution.failed", sessionID: "ses_failed", error: { message: "maximum context length exceeded" } })
+  await recovery.handle({ type: "session.execution.failed", sessionID: "ses_other", error: { message: "provider unavailable" } })
+
+  expect(compacted).toEqual([{ sessionID: "ses_error" }, { sessionID: "ses_failed" }])
+})
+
+test("a pending compaction incident blocks a second execution.failed until a compaction terminal closes it", async () => {
+  const compacted = []
+  const recovery = createNativeContextLimitRecovery({ session: { compact: async (input) => { compacted.push(input) } }, log: () => {} })
+
+  await recovery.handle({ type: "session.execution.failed", sessionID: "ses_1", error: { message: "prompt is too long" } })
+  await recovery.handle({ type: "session.execution.failed", sessionID: "ses_1", error: { message: "prompt is too long" } })
+  expect(compacted).toEqual([{ sessionID: "ses_1" }])
+
+  await recovery.handle({ type: "session.compaction.failed", sessionID: "ses_1" })
+  await recovery.handle({ type: "session.execution.failed", sessionID: "ses_1", error: { message: "prompt is too long" } })
+  expect(compacted).toEqual([{ sessionID: "ses_1" }, { sessionID: "ses_1" }])
+})

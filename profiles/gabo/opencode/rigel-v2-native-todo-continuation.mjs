@@ -37,7 +37,8 @@ const SHELL_TOOLS = new Set(["shell", "bash", "terminal"])
 const INTERNAL_INITIATOR_MARKER = "<!-- OMO_INTERNAL_INITIATOR -->"
 const INTERNAL_NOREPLY_MARKER = "<!-- OMO_INTERNAL_NOREPLY -->"
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "error", "cancelled"])
-const ABORT_ERROR_NAMES = new Set(["MessageAbortedError", "AbortError"])
+/** Shared by the enforcer and the compaction gate so an abort is never suppressed. */
+export const ABORT_ERROR_NAMES = new Set(["MessageAbortedError", "AbortError"])
 const TOKEN_LIMIT_PATTERN = /(?:prompt is too long|context length|token limit|maximum context)/i
 const UNRECOVERABLE_PATTERN = /(?:unrecoverable|invalid_request_error|invalid api key|authentication_error|permission_error)/i
 
@@ -399,6 +400,7 @@ function isCompactionEvent(type) {
   return type === "session.compacted"
     || type === "session.compaction.started"
     || type === "session.compaction.ended"
+    || type === "session.compaction.failed"
     || type === "session.next.compaction.started"
     || type === "session.next.compaction.ended"
 }

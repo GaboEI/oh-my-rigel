@@ -16,6 +16,7 @@ import { CONTINUATION_PROMPT_MARKER } from "./rigel-v2-native-request-steps.mjs"
 import { OPENCLAW_STATUS_KEY, createOpenclawStatusDocument } from "./rigel-v2-native-openclaw-agent-status.mjs"
 import { createNativeOpenclaw } from "./rigel-v2-native-openclaw.mjs"
 import { TASK_TOOL_NAMES } from "./tools/task.tools.mjs"
+import { awaitClaim } from "../rigel-v2-recovery-arbitration.mjs"
 
 // Deterministic event feed for the reactive-fallback tests. The generator
 // blocks until an event is pushed, and signals consumption only AFTER the
@@ -4088,4 +4089,275 @@ test("N45 rejects a hallucinated slug task_id on the background route before adm
   } finally {
     await dispose()
   }
+})
+
+// N20: compaction-in-flight gate. Every event push resolves only after the
+// runtime finished processing the event, so assertions never race the loop.
+async function awaitFeedConsumed(feed, event, label, ms = 2000) {
+  const consumed = feed.consumed()
+  feed.push(event)
+  await Promise.race([
+    consumed,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`timed out after ${ms}ms waiting for ${label}`)), ms)),
+  ])
+}
+
+function quotaFailureEvent(sessionID) {
+  return {
+    type: "session.execution.failed",
+    data: { sessionID, error: { name: "QuotaExceededError", message: "quota exceeded" } },
+  }
+}
+
+test("N20 suppresses the reactive fallback while a compaction is in flight", async () => {
+  const switched = []
+  const prompts = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  context.session.prompt = async (input) => { prompts.push(input); return { data: {} } }
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      await feed.requestHook(childRequest())
+      await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID: "ses_child" } }, "compaction started")
+      await awaitFeedConsumed(feed, quotaFailureEvent("ses_child"), "execution failed")
+      expect(switched).toEqual([])
+      expect(prompts.filter((call) => call?.text === "continue")).toEqual([])
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("N20 suppresses the paired execution.failed after session.compaction.failed and settles the claim", async () => {
+  const switched = []
+  const prompts = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  context.session.prompt = async (input) => { prompts.push(input); return { data: {} } }
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      await feed.requestHook(childRequest())
+      await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID: "ses_child" } }, "compaction started")
+      await awaitFeedConsumed(feed, { type: "session.compaction.failed", properties: { sessionID: "ses_child" } }, "compaction failed")
+      const failure = quotaFailureEvent("ses_child")
+      await awaitFeedConsumed(feed, failure, "paired execution failed")
+      expect(switched).toEqual([])
+      expect(prompts.filter((call) => call?.text === "continue")).toEqual([])
+      expect(await awaitClaim(failure, { timeoutMs: 1000 })).toBe("retry-owned")
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("N20 walks the fallback chain after a compaction ends", async () => {
+  const switched = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      for (const terminal of ["session.compaction.ended", "session.compacted"]) {
+        const sessionID = `ses_after_${terminal.split(".").at(-1)}`
+        const input = { ...childRequest(), sessionID }
+        await feed.requestHook(input)
+        await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID } }, `${terminal} started`)
+        await awaitFeedConsumed(feed, { type: terminal, properties: { sessionID } }, terminal)
+        await awaitFeedConsumed(feed, quotaFailureEvent(sessionID), `${terminal} failure`)
+      }
+      expect(switched).toEqual([
+        { sessionID: "ses_after_ended", model: { providerID: "openai", id: "gpt-6-luna-fast" } },
+        { sessionID: "ses_after_compacted", model: { providerID: "openai", id: "gpt-6-luna-fast" } },
+      ])
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("N20 does not arm the post-compaction monitor on session.compaction.failed", async () => {
+  const originalMetadata = nativeManifest.metadata
+  nativeManifest.metadata = { global: { gates: { preemptive_compaction: true } } }
+  const feed = createEventFeed()
+  const registrations = []
+  const compacted = []
+  let currentMessage
+  const context = {
+    location: { directory: "/native-v2" },
+    agent: {
+      list: async () => ({ data: [{ id: "explore", name: "Explore", mode: "subagent" }] }),
+      transform: async () => ({ dispose() {} }),
+      reload: async () => {},
+    },
+    model: { list: async () => ({ data: [{ providerID: "openai", id: "gpt-5", limit: { context: 100_000 } }] }) },
+    event: { subscribe: feed.subscribe },
+    session: {
+      hook: async (name, handler) => {
+        registrations.push({ name, handler })
+        return { dispose() {} }
+      },
+      context: async () => [currentMessage],
+      compact: async (input) => { compacted.push(input) },
+      prompt: async () => ({ data: {} }),
+    },
+    tool: { transform: async (callback) => { callback({ add() {} }); return { dispose() {} } } },
+  }
+  try {
+    await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+      const dispose = await plugin.setup(context)
+      try {
+        await awaitFeedConsumed(feed, { type: "session.compaction.failed", properties: { sessionID: "ses_failed_compaction" } }, "compaction failed")
+        const contextRegistration = registrations.find((registration) => registration.name === "context")
+        expect(typeof contextRegistration?.handler).toBe("function")
+        for (const id of ["m1", "m2", "m3"]) {
+          currentMessage = {
+            id,
+            type: "assistant",
+            model: { providerID: "openai", id: "gpt-5" },
+            tokens: { input: 10, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            content: [{ type: "reasoning", text: "thinking" }],
+          }
+          await contextRegistration.handler({
+            sessionID: "ses_failed_compaction",
+            agent: "explore",
+            model: { providerID: "openai", modelID: "gpt-5" },
+            system: [],
+            messages: [{ role: "user", content: "go" }],
+            options: {},
+          })
+        }
+        // A failed compaction never lands, so the degradation monitor must not
+        // have been armed: three no-text tails trigger no recovery compaction.
+        expect(compacted).toEqual([])
+      } finally {
+        await dispose()
+      }
+    })
+  } finally {
+    if (originalMetadata === undefined) delete nativeManifest.metadata
+    else nativeManifest.metadata = originalMetadata
+  }
+})
+
+function tokenLimitFailureEvent(sessionID) {
+  return {
+    type: "session.execution.failed",
+    data: { sessionID, error: { name: "ContextLengthError", message: "prompt is too long for this context length" } },
+  }
+}
+
+test("N20 suppresses a token-limit execution.failed during in-flight compaction before context recovery can compact", async () => {
+  const compacted = []
+  const switched = []
+  const prompts = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  context.session.compact = async (input) => { compacted.push(input) }
+  context.session.prompt = async (input) => { prompts.push(input); return { data: {} } }
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      await feed.requestHook(childRequest())
+      await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID: "ses_child" } }, "compaction started")
+      const failure = tokenLimitFailureEvent("ses_child")
+      await awaitFeedConsumed(feed, failure, "token-limit execution failed")
+      expect(compacted).toEqual([])
+      expect(switched).toEqual([])
+      expect(prompts.filter((call) => call?.text === "continue")).toEqual([])
+      expect(await awaitClaim(failure, { timeoutMs: 1000 })).toBe("retry-owned")
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("N20 suppresses the paired token-limit execution.failed after compaction.failed without a second compact", async () => {
+  const compacted = []
+  const switched = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  context.session.compact = async (input) => { compacted.push(input) }
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      await feed.requestHook(childRequest())
+      await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID: "ses_child" } }, "compaction started")
+      await awaitFeedConsumed(feed, { type: "session.compaction.failed", properties: { sessionID: "ses_child" } }, "compaction failed")
+      const failure = tokenLimitFailureEvent("ses_child")
+      await awaitFeedConsumed(feed, failure, "paired token-limit failure")
+      expect(compacted).toEqual([])
+      expect(switched).toEqual([])
+      expect(await awaitClaim(failure, { timeoutMs: 1000 })).toBe("retry-owned")
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("N20 never suppresses a MessageAbortedError during in-flight compaction and the model chain still walks", async () => {
+  const switched = []
+  const prompts = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  context.session.prompt = async (input) => { prompts.push(input); return { data: {} } }
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      await feed.requestHook(childRequest())
+      await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID: "ses_child" } }, "compaction started")
+      await awaitFeedConsumed(feed, {
+        type: "session.error",
+        data: { sessionID: "ses_child", error: { name: "MessageAbortedError", message: "aborted" } },
+      }, "aborted failure")
+      expect(switched).toEqual([{ sessionID: "ses_child", model: { providerID: "openai", id: "gpt-6-luna-fast" } }])
+      expect(prompts.filter((call) => call?.text === "continue")).toEqual([])
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("N20 latch survives a session.error and suppresses the next paired execution.failed as retry-owned", async () => {
+  const switched = []
+  const prompts = []
+  const feed = createEventFeed()
+  const context = reactiveFallbackContext(feed, {
+    switchModel: async (input) => { switched.push(input); return { data: {} } },
+  })
+  context.session.prompt = async (input) => { prompts.push(input); return { data: {} } }
+  await withLiveAgentConfig({ explore: { fallback_models: ["openai/gpt-6-luna-fast(low)"] } }, async () => {
+    const dispose = await plugin.setup(context)
+    try {
+      await feed.requestHook(childRequest())
+      await awaitFeedConsumed(feed, { type: "session.compaction.started", properties: { sessionID: "ses_child" } }, "compaction started")
+      await awaitFeedConsumed(feed, { type: "session.compaction.failed", properties: { sessionID: "ses_child" } }, "compaction failed")
+      await awaitFeedConsumed(feed, {
+        type: "session.error",
+        data: { sessionID: "ses_child", error: { name: "QuotaExceededError", message: "quota exceeded" } },
+      }, "unpaired session.error")
+      expect(switched).toHaveLength(1)
+      expect(prompts.filter((call) => call?.text === "continue")).toHaveLength(1)
+      const failure = quotaFailureEvent("ses_child")
+      await awaitFeedConsumed(feed, failure, "paired execution.failed")
+      expect(switched).toHaveLength(1)
+      expect(prompts.filter((call) => call?.text === "continue")).toHaveLength(1)
+      expect(await awaitClaim(failure, { timeoutMs: 1000 })).toBe("retry-owned")
+    } finally {
+      await dispose()
+    }
+  })
 })

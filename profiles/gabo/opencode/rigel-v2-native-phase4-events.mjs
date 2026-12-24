@@ -83,11 +83,19 @@ export function createNativeContextLimitRecovery({ session, log = console.error,
     async handle(event) {
       const sessionID = eventSessionID(event)
       if (!sessionID) return false
-      if (event?.type === "session.deleted" || event?.type === "session.compacted") {
+      if (event?.type === "session.deleted"
+        || event?.type === "session.compacted"
+        || event?.type === "session.compaction.ended"
+        || event?.type === "session.compaction.failed") {
         registry.end(sessionID)
         return false
       }
-      if (event?.type !== "session.error" || !TOKEN_LIMIT_PATTERN.test(eventMessage(event))) return false
+      // The host 2.6.7 surfaces token-limit failures as `session.execution.failed`
+      // instead of `session.error`, so both failure event names request the same
+      // recovery compaction. An execution failure never closes the incident; only
+      // deletion and a compaction terminal do.
+      const isFailureType = event?.type === "session.error" || event?.type === "session.execution.failed"
+      if (!isFailureType || !TOKEN_LIMIT_PATTERN.test(eventMessage(event))) return false
       if (registry.has(sessionID)) return false
       if (typeof session?.compact !== "function") return false
       if (!registry.begin(sessionID)) return false

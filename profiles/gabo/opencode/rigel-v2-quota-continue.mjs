@@ -192,6 +192,10 @@ export function createQuotaContinueController({ limit = QUOTA_CONTINUE_LIMIT, lo
       const state = sessions.get(sessionID)
       if (state) state.inFlight = false
     },
+    /** Read-only: whether a failure dispatch is currently in flight. */
+    isFailureInFlight(sessionID) {
+      return sessions.get(sessionID)?.inFlight === true
+    },
     continueCount,
     limitReached(sessionID) {
       return continueCount(sessionID) >= limit

@@ -24,8 +24,13 @@
  * (`rigel-v2-native-phase4-events.mjs`) and this preemptive trigger never hold two
  * pending compaction requests for one session.
  *
- * Pure module: only injected dependencies, no imports, no I/O.
+ * Pure module: no I/O and no timers; the only imports are the shared error
+ * taxonomy helpers used to classify abort/error payloads.
  */
+
+import { getRuntimeFallbackErrorName } from "./rigel-v2-background-error.mjs"
+import { ABORT_ERROR_NAMES } from "./rigel-v2-native-todo-continuation.mjs"
+import { extractFailureError } from "./rigel-v2-quota-continue.mjs"
 
 // ---------------------------------------------------------------------------
 // V1 constants (byte-faithful)
@@ -263,6 +268,168 @@ export function createNativeCompactionIncidentRegistry({ pendingTimeoutMs = INCI
     },
     clearAll() {
       pending.clear()
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// N20 compaction-in-flight gate (upstream compaction-in-flight.ts contract)
+// ---------------------------------------------------------------------------
+
+/**
+ * Upstream `COMPACTION_REGISTRY_TTL_MS`. This gate is a SEPARATE registry from
+ * the 60 s admission incident above: it survives a lost compaction terminal for
+ * fifteen minutes without delaying the incident self-heal or the dedupe guard.
+ */
+export const COMPACTION_IN_FLIGHT_TTL_MS = 900_000
+
+/**
+ * Correlates the host pair `session.compaction.failed` → `session.execution.failed`:
+ * the first `session.execution.failed` inside this window is suppressed, and
+ * the in-flight gate is never closed by an execution failure.
+ */
+export const POST_COMPACTION_FAILED_LATCH_MS = 5_000
+
+function eventSessionID(event) {
+  const sessionID = event?.sessionID
+    ?? event?.data?.sessionID
+    ?? event?.data?.session?.id
+    ?? event?.properties?.sessionID
+  return typeof sessionID === "string" && sessionID.length > 0 ? sessionID : undefined
+}
+
+function eventIsAbortFailure(event) {
+  const name = getRuntimeFallbackErrorName(extractFailureError(event))
+  return typeof name === "string" && ABORT_ERROR_NAMES.has(name)
+}
+
+const FAILURE_EVENT_TYPES = new Set(["session.error", "session.execution.failed"])
+
+/**
+ * Create the native V2 compaction-in-flight gate.
+ *
+ * Armed by the runtime `compaction` hook and `session.compaction.started`;
+ * closed by `session.compacted`, `session.compaction.ended`,
+ * `session.compaction.failed` and `session.deleted`. `session.idle` never closes
+ * it and `session.execution.failed` never closes it. On
+ * `session.compaction.failed` the entry closes immediately and a short latch
+ * suppresses only the first paired `session.execution.failed` for that session.
+ */
+export function createNativeCompactionInFlightGate({
+  now = () => Date.now(),
+  ttlMs = COMPACTION_IN_FLIGHT_TTL_MS,
+  latchMs = POST_COMPACTION_FAILED_LATCH_MS,
+} = {}) {
+  const inFlight = new Map()
+  const failedLatch = new Map()
+
+  const valid = (sessionID) => typeof sessionID === "string" && sessionID.length > 0
+
+  // Expired entries are pruned on every public operation (never a timer), so a
+  // latch without its paired failure and an in-flight entry whose terminal was
+  // lost cannot stay in memory for the plugin lifetime.
+  const sweepExpired = () => {
+    const timestamp = now()
+    for (const [sessionID, armedAt] of inFlight) {
+      if (timestamp - armedAt >= ttlMs) inFlight.delete(sessionID)
+    }
+    for (const [sessionID, failedAt] of failedLatch) {
+      if (timestamp - failedAt >= latchMs) failedLatch.delete(sessionID)
+    }
+  }
+
+  const arm = (sessionID) => {
+    sweepExpired()
+    if (!valid(sessionID)) return false
+    inFlight.set(sessionID, now())
+    failedLatch.delete(sessionID)
+    return true
+  }
+
+  const close = (sessionID) => {
+    sweepExpired()
+    if (!valid(sessionID)) return false
+    inFlight.delete(sessionID)
+    failedLatch.delete(sessionID)
+    return true
+  }
+
+  const fail = (sessionID) => {
+    sweepExpired()
+    if (!valid(sessionID)) return false
+    inFlight.delete(sessionID)
+    failedLatch.set(sessionID, now())
+    return true
+  }
+
+  const observeEvent = (event) => {
+    sweepExpired()
+    const sessionID = eventSessionID(event)
+    if (!valid(sessionID)) return
+    const type = event?.type
+    if (type === "session.compaction.started") {
+      inFlight.set(sessionID, now())
+      failedLatch.delete(sessionID)
+      return
+    }
+    if (type === "session.compacted" || type === "session.compaction.ended" || type === "session.deleted") {
+      inFlight.delete(sessionID)
+      failedLatch.delete(sessionID)
+      return
+    }
+    if (type === "session.compaction.failed") {
+      inFlight.delete(sessionID)
+      failedLatch.set(sessionID, now())
+    }
+  }
+
+  return {
+    arm,
+    close,
+    fail,
+    observeEvent,
+    isInFlight(sessionID) {
+      sweepExpired()
+      return valid(sessionID) && inFlight.has(sessionID)
+    },
+    isLatchActive(sessionID) {
+      sweepExpired()
+      return valid(sessionID) && failedLatch.has(sessionID)
+    },
+    /**
+     * Event-aware failure suppression for the event loop's single decision:
+     * true when the failure belongs to the compaction lane (in flight, or the
+     * first paired `session.execution.failed` after `session.compaction.failed`).
+     * Abort errors and a failure already owned by an in-flight retry are never
+     * suppressed; `session.error` never consumes the post-failed latch. Only a
+     * genuine suppression consumes the latch, once.
+     */
+    suppressesFailureEvent(event, { retryInFlight = false } = {}) {
+      sweepExpired()
+      const sessionID = eventSessionID(event)
+      if (!sessionID || retryInFlight) return false
+      const type = event?.type
+      if (!FAILURE_EVENT_TYPES.has(type)) return false
+      if (eventIsAbortFailure(event)) return false
+      if (inFlight.has(sessionID)) return true
+      if (type !== "session.execution.failed" || !failedLatch.has(sessionID)) return false
+      failedLatch.delete(sessionID)
+      return true
+    },
+    /** Read-only entry counts for both maps (after pruning expired entries). */
+    size() {
+      sweepExpired()
+      return { inFlight: inFlight.size, failedLatch: failedLatch.size }
+    },
+    clear(sessionID) {
+      sweepExpired()
+      inFlight.delete(sessionID)
+      failedLatch.delete(sessionID)
+    },
+    clearAll() {
+      sweepExpired()
+      inFlight.clear()
+      failedLatch.clear()
     },
   }
 }

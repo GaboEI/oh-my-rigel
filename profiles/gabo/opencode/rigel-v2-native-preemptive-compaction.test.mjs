@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import * as preemptive from "./rigel-v2-native-preemptive-compaction.mjs"
 import {
   ANTHROPIC_GA_1M_LIMIT,
   DEFAULT_ANTHROPIC_ACTUAL_LIMIT,
@@ -409,5 +410,95 @@ describe("preemptive compaction", () => {
 
   test("#then the pending timeout constant is a positive window", () => {
     expect(INCIDENT_PENDING_TIMEOUT_MS).toBeGreaterThan(0)
+  })
+})
+
+describe("#given the compaction-in-flight gate", () => {
+  test("#then the gate TTL is 900s while the admission incident self-heals at 60s", () => {
+    let clock = 0
+    const gate = preemptive.createNativeCompactionInFlightGate({ now: () => clock })
+    const incident = createNativeCompactionIncidentRegistry({ now: () => clock, pendingTimeoutMs: INCIDENT_PENDING_TIMEOUT_MS })
+
+    expect(preemptive.COMPACTION_IN_FLIGHT_TTL_MS).toBe(900_000)
+    expect(preemptive.POST_COMPACTION_FAILED_LATCH_MS).toBe(5_000)
+
+    gate.arm("ses_guard")
+    incident.begin("ses_guard")
+    clock = 60_000
+    expect(incident.has("ses_guard")).toBe(false)
+    expect(gate.isInFlight("ses_guard")).toBe(true)
+    clock = 899_999
+    expect(gate.isInFlight("ses_guard")).toBe(true)
+    clock = 900_000
+    expect(gate.isInFlight("ses_guard")).toBe(false)
+  })
+
+  test("#then session.compaction.failed closes in-flight and latches only the first paired execution failure", () => {
+    let clock = 0
+    const gate = preemptive.createNativeCompactionInFlightGate({ now: () => clock })
+
+    gate.arm("ses_fail")
+    gate.observeEvent({ type: "session.compaction.failed", properties: { sessionID: "ses_fail" } })
+    expect(gate.isInFlight("ses_fail")).toBe(false)
+    expect(gate.isLatchActive("ses_fail")).toBe(true)
+    // A session.error event never consumes the post-failed latch.
+    expect(gate.suppressesFailureEvent({
+      type: "session.error",
+      properties: { sessionID: "ses_fail" },
+      error: { name: "QuotaExceededError", message: "quota exceeded" },
+    })).toBe(false)
+    expect(gate.isLatchActive("ses_fail")).toBe(true)
+    // Abort errors and an already-active retry are outside the compaction lane.
+    expect(gate.suppressesFailureEvent({
+      type: "session.execution.failed",
+      properties: { sessionID: "ses_fail" },
+      error: { name: "MessageAbortedError" },
+    })).toBe(false)
+    expect(gate.suppressesFailureEvent({
+      type: "session.execution.failed",
+      properties: { sessionID: "ses_fail" },
+      error: { name: "QuotaExceededError", message: "quota exceeded" },
+    }, { retryInFlight: true })).toBe(false)
+    expect(gate.isLatchActive("ses_fail")).toBe(true)
+    // The first correlatable paired execution failure consumes the latch once.
+    expect(gate.suppressesFailureEvent({
+      type: "session.execution.failed",
+      properties: { sessionID: "ses_fail" },
+      error: { name: "QuotaExceededError", message: "quota exceeded" },
+    })).toBe(true)
+    expect(gate.isLatchActive("ses_fail")).toBe(false)
+    expect(gate.suppressesFailureEvent({
+      type: "session.execution.failed",
+      properties: { sessionID: "ses_fail" },
+      error: { name: "QuotaExceededError", message: "quota exceeded" },
+    })).toBe(false)
+  })
+
+  test("#then in-flight suppresses non-abort failures without an active retry but never an abort", () => {
+    const gate = preemptive.createNativeCompactionInFlightGate({ now: () => 0 })
+    gate.arm("ses_busy")
+    const error = { name: "QuotaExceededError", message: "quota exceeded" }
+
+    expect(gate.suppressesFailureEvent({ type: "session.error", properties: { sessionID: "ses_busy" }, error })).toBe(true)
+    expect(gate.suppressesFailureEvent({ type: "session.execution.failed", properties: { sessionID: "ses_busy" }, error })).toBe(true)
+    expect(gate.suppressesFailureEvent({ type: "session.execution.failed", properties: { sessionID: "ses_busy" }, error }, { retryInFlight: true })).toBe(false)
+    expect(gate.suppressesFailureEvent({ type: "session.error", properties: { sessionID: "ses_busy" }, error: { name: "MessageAbortedError" } })).toBe(false)
+    expect(gate.suppressesFailureEvent({ type: "session.execution.failed", properties: { sessionID: "ses_busy" }, error: { name: "AbortError" } })).toBe(false)
+    // Failure events never close the armed in-flight entry.
+    gate.observeEvent({ type: "session.execution.failed", properties: { sessionID: "ses_busy" } })
+    expect(gate.isInFlight("ses_busy")).toBe(true)
+  })
+
+  test("#then expired entries are swept from both maps on every public operation", () => {
+    let clock = 0
+    const gate = preemptive.createNativeCompactionInFlightGate({ now: () => clock })
+    gate.arm("ses_in_flight")
+    gate.arm("ses_latched")
+    gate.observeEvent({ type: "session.compaction.failed", properties: { sessionID: "ses_latched" } })
+    expect(gate.size()).toEqual({ inFlight: 1, failedLatch: 1 })
+
+    clock = 900_000
+    expect(gate.isInFlight("ses_other")).toBe(false)
+    expect(gate.size()).toEqual({ inFlight: 0, failedLatch: 0 })
   })
 })

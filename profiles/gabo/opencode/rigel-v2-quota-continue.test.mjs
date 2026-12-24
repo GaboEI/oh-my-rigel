@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin from "./rigel-v2-native.mjs"
+import { createQuotaContinueController } from "./rigel-v2-quota-continue.mjs"
 
 // Deterministic event feed, identical in behavior to the runtime test helper:
 // the generator blocks until an event is pushed and signals consumption only
@@ -630,3 +631,207 @@ for (const nonQuotaCase of [
     })
   })
 }
+
+test("models_distribution round_robin rotates reactive fallback rungs per target while controls hold", async () => {
+  // Unique targets keep the module-level distributeModels cursor isolated.
+  const rrAgent = "quota-rr-agent"
+  const seqAgent = "quota-seq-agent"
+  const n51Agent = "quota-n51-agent"
+  const limitAgent = "quota-limit-agent"
+
+  // Control 1: round_robin alternates the same target while sequential stays fixed.
+  {
+    const models = rungModels(2)
+    const selectors = fallbackSelectors(models)
+    const feed = createEventFeed()
+    const harness = quotaContext(feed, { models })
+    await withLiveConfig({
+      agents: {
+        [rrAgent]: { model: "opencode-go/grok-4.7", fallback_models: selectors, models_distribution: "round_robin" },
+        [seqAgent]: { model: "opencode-go/grok-4.7", fallback_models: selectors, models_distribution: "sequential" },
+      },
+    }, async () => {
+      const dispose = await plugin.setup(harness.context)
+      try {
+        await feed.requestHook(requestFor("ses_rr_1", rrAgent))
+        await feed.requestHook(requestFor("ses_rr_2", rrAgent))
+        await feed.requestHook(requestFor("ses_seq_1", seqAgent))
+        await feed.requestHook(requestFor("ses_seq_2", seqAgent))
+        await pushAndAwait(feed, quotaEvent("ses_rr_1"), "round_robin first session")
+        await pushAndAwait(feed, quotaEvent("ses_rr_2"), "round_robin second session")
+        await pushAndAwait(feed, quotaEvent("ses_seq_1"), "sequential first session")
+        await pushAndAwait(feed, quotaEvent("ses_seq_2"), "sequential second session")
+        const switchedFor = (sessionID) => harness.switchCalls
+          .filter((call) => call.sessionID === sessionID)
+          .map((call) => call.model.id)
+        expect(switchedFor("ses_rr_1")).toEqual(["quota-rung-1"])
+        expect(switchedFor("ses_rr_2")).toEqual(["quota-rung-2"])
+        expect(switchedFor("ses_seq_1")).toEqual(["quota-rung-1"])
+        expect(switchedFor("ses_seq_2")).toEqual(["quota-rung-1"])
+      } finally {
+        await dispose()
+      }
+    })
+  }
+
+  // Control 2 (N51): round_robin only reorders the chain already filtered by
+  // exclude_models / allowedProviders, so the disallowed rung never wins.
+  {
+    const models = [
+      { providerID: "opencode-go", id: "grok-4.7", enabled: true },
+      { providerID: "openai", id: "quota-rung-1", enabled: true },
+      { providerID: "deepseek", id: "quota-rung-2", enabled: true },
+    ]
+    const feed = createEventFeed()
+    const harness = quotaContext(feed, { models })
+    await withLiveConfig({
+      exclude_models: ["openai/quota-rung-1"],
+      task: { allowedProviders: ["deepseek"] },
+      agents: {
+        [n51Agent]: {
+          model: "opencode-go/grok-4.7",
+          fallback_models: ["openai/quota-rung-1", "deepseek/quota-rung-2"],
+          models_distribution: "round_robin",
+        },
+      },
+    }, async () => {
+      const dispose = await plugin.setup(harness.context)
+      try {
+        await feed.requestHook(requestFor("ses_n51_1", n51Agent))
+        await feed.requestHook(requestFor("ses_n51_2", n51Agent))
+        await pushAndAwait(feed, quotaEvent("ses_n51_1"), "N51 first session")
+        await pushAndAwait(feed, quotaEvent("ses_n51_2"), "N51 second session")
+        const switchedFor = (sessionID) => harness.switchCalls
+          .filter((call) => call.sessionID === sessionID)
+          .map((call) => call.model.id)
+        expect(switchedFor("ses_n51_1")).toEqual(["quota-rung-2"])
+        expect(switchedFor("ses_n51_2")).toEqual(["quota-rung-2"])
+      } finally {
+        await dispose()
+      }
+    })
+  }
+
+  // Control 3: round_robin does not raise or bypass the six-continue cap.
+  {
+    const models = rungModels(7)
+    const feed = createEventFeed()
+    const harness = quotaContext(feed, { models, synthetic: true })
+    await withLiveConfig({
+      agents: {
+        [limitAgent]: {
+          model: "opencode-go/grok-4.7",
+          fallback_models: fallbackSelectors(models),
+          models_distribution: "round_robin",
+        },
+      },
+    }, async () => {
+      const dispose = await plugin.setup(harness.context)
+      try {
+        await feed.requestHook(requestFor("ses_limit", limitAgent))
+        for (let index = 0; index < 7; index += 1) {
+          await pushAndAwait(feed, quotaEvent("ses_limit"), `limit failure ${index + 1}`)
+        }
+        expect(continuePrompts(harness.promptCalls, "ses_limit")).toHaveLength(6)
+      } finally {
+        await dispose()
+      }
+    })
+  }
+})
+
+test("quota continue exposes whether a failure dispatch is in flight without creating state", () => {
+  const controller = createQuotaContinueController({ log: () => {} })
+  expect(controller.isFailureInFlight("ses_absent")).toBe(false)
+
+  const admitted = controller.beginFailure("ses_active", {
+    error: { name: "QuotaExceededError", message: "quota exceeded" },
+    eventType: "session.error",
+    model: "openai/rung",
+  })
+  expect(admitted.status).toBe("accepted")
+  expect(controller.isFailureInFlight("ses_active")).toBe(true)
+
+  controller.endFailure("ses_active")
+  expect(controller.isFailureInFlight("ses_active")).toBe(false)
+})
+
+test("reactive round_robin resolves a display-name hook agent to the same proactive target cursor", async () => {
+  const models = rungModels(2)
+  const selectors = fallbackSelectors(models)
+  const feed = createEventFeed()
+  const harness = quotaContext(feed, {
+    models,
+    childIDs: ["ses_delegated"],
+    agents: [{ id: "quota-display", name: "Quota-display - worker", mode: "subagent" }],
+  })
+  await withLiveConfig({
+    agents: {
+      "quota-display": {
+        model: "opencode-go/grok-4.7",
+        fallback_models: selectors,
+        models_distribution: "round_robin",
+      },
+    },
+  }, async () => {
+    const dispose = await plugin.setup(harness.context)
+    try {
+      // Proactive delegation resolves through the inventory id and advances
+      // the shared `agent:quota-display` cursor once.
+      await feed.definition.execute(
+        { subagent_type: "Quota-display - worker", prompt: "Work." },
+        { sessionID: "ses_parent" },
+      )
+      // The request hook carries the display name for a second session.
+      await feed.requestHook(requestFor("ses_display", "Quota-display - worker"))
+
+      await pushAndAwait(feed, quotaEvent("ses_display"), "display-name failure")
+      await pushAndAwait(feed, quotaEvent("ses_delegated"), "delegated failure")
+
+      const switchedFor = (sessionID) => harness.switchCalls
+        .filter((call) => call.sessionID === sessionID)
+        .map((call) => call.model.id)
+      expect(switchedFor("ses_display")).toEqual(["quota-rung-2"])
+      expect(switchedFor("ses_delegated")).toEqual(["quota-rung-1"])
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+test("reactive round_robin follows the category distribution policy and target", async () => {
+  const models = rungModels(2)
+  const categoryName = "quota-rr-category"
+  const feed = createEventFeed()
+  const harness = quotaContext(feed, {
+    models,
+    childIDs: ["ses_cat_a", "ses_cat_b"],
+    agents: [{ id: "Sisyphus-Junior", name: "Sisyphus-Junior", mode: "subagent" }],
+  })
+  await withLiveConfig({
+    categories: {
+      [categoryName]: {
+        model: "opencode-go/grok-4.7",
+        fallback_models: fallbackSelectors(models),
+        models_distribution: "round_robin",
+      },
+    },
+  }, async () => {
+    const dispose = await plugin.setup(harness.context)
+    try {
+      await feed.definition.execute({ category: categoryName, prompt: "Work A." }, { sessionID: "ses_parent" })
+      await feed.definition.execute({ category: categoryName, prompt: "Work B." }, { sessionID: "ses_parent" })
+
+      await pushAndAwait(feed, quotaEvent("ses_cat_a"), "category A failure")
+      await pushAndAwait(feed, quotaEvent("ses_cat_b"), "category B failure")
+
+      const switchedFor = (sessionID) => harness.switchCalls
+        .filter((call) => call.sessionID === sessionID)
+        .map((call) => call.model.id)
+      expect(switchedFor("ses_cat_a")).toEqual(["quota-rung-1"])
+      expect(switchedFor("ses_cat_b")).toEqual(["quota-rung-2"])
+    } finally {
+      await dispose()
+    }
+  })
+})

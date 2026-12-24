@@ -97,7 +97,7 @@ import { createFileBackgroundState, createStorageBackgroundState } from "./rigel
 import { createFlowRules } from "./rigel-v2-native-flow-rules.mjs"
 import { createNativeCompactionContextHook, isCompactionSummaryRequest } from "./rigel-v2-native-compaction-context.mjs"
 import { createNativeCompactionTodoPreserver } from "./rigel-v2-native-compaction-todo-preserver.mjs"
-import { createNativePreemptiveCompaction, createNativeCompactionIncidentRegistry, readAssistantUsage, resolveNativeContextLimit } from "./rigel-v2-native-preemptive-compaction.mjs"
+import { createNativeCompactionInFlightGate, createNativePreemptiveCompaction, createNativeCompactionIncidentRegistry, readAssistantUsage, resolveNativeContextLimit } from "./rigel-v2-native-preemptive-compaction.mjs"
 import { applyPromptAdmission, createImageResizerStep, createStopContinuationState, resolveRequestShape, runRequestSteps } from "./rigel-v2-native-request-steps.mjs"
 import { validateAndRepairMessages } from "./rigel-v2-native-message-repair.mjs"
 import { createNativeAutoSlashCommandHook } from "./rigel-v2-auto-slash-command-bridge.mjs"
@@ -1213,8 +1213,84 @@ export default {
         return true
       })
     }
+    // N56-b: one canonical model-distribution route (`target` + effective
+    // distribution) shared by proactive delegation, `sessionFallback` seeding
+    // and the reactive fallback. `delegateNamedAgent` identifies a child by
+    // `agent.id ?? agent.name`; the host hook can surface a display name
+    // instead, so both resolve to the same canonical id before the shared
+    // `distributeModels` cursor is touched.
+    let agentIdentityEntriesPromise
+    const readAgentIdentityEntries = () => {
+      if (!agentIdentityEntriesPromise) {
+        agentIdentityEntriesPromise = (async () => {
+          const entries = []
+          const push = (id, name) => {
+            const cleanId = typeof id === "string" && id.trim() ? id.trim() : ""
+            if (!cleanId || entries.some((entry) => entry.id === cleanId)) return
+            entries.push({ id: cleanId, name: typeof name === "string" ? name.trim() : "" })
+          }
+          if (typeof context?.agent?.list === "function") {
+            try {
+              const listed = await context.agent.list({ location })
+              const rows = Array.isArray(listed) ? listed : (Array.isArray(listed?.data) ? listed.data : [])
+              for (const row of rows) {
+                if (!row || typeof row !== "object") continue
+                push(row.id ?? row.agent?.id ?? row.name, row.name ?? row.agent?.name)
+              }
+            } catch (error) {
+              console.error(`[oh-my-rigel] Native V2 agent inventory lookup failed: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
+          for (const id of registeredAgents) push(id, manifest?.agents?.[id]?.name)
+          if (manifest?.agents && typeof manifest.agents === "object") {
+            for (const [id, definition] of Object.entries(manifest.agents)) push(id, definition?.name)
+          }
+          return entries
+        })()
+      }
+      return agentIdentityEntriesPromise
+    }
+    const canonicalAgentIdentity = async (agent) => {
+      if (agent && typeof agent === "object") {
+        const id = typeof agent.id === "string" && agent.id.trim() ? agent.id.trim() : ""
+        if (id) return id
+        const name = typeof agent.name === "string" ? agent.name.trim() : ""
+        return name ? canonicalAgentIdentity(name) : ""
+      }
+      const raw = typeof agent === "string" ? agent.trim() : ""
+      if (!raw) return ""
+      const entries = await readAgentIdentityEntries()
+      const wanted = raw.toLocaleLowerCase()
+      const exact = entries.find((entry) => entry.id.toLocaleLowerCase() === wanted)
+        ?? entries.find((entry) => entry.name && entry.name.toLocaleLowerCase() === wanted)
+      if (exact) return exact.id
+      const base = normalizeAgentOverrideKey(raw)
+      if (!base) return raw
+      const byBase = entries.find((entry) => normalizeAgentOverrideKey(entry.id) === base)
+        ?? entries.find((entry) => entry.name && normalizeAgentOverrideKey(entry.name) === base)
+      if (byBase) return byBase.id
+      const registered = registeredAgents.find((id) => id.toLocaleLowerCase() === wanted)
+        ?? registeredAgents.find((id) => normalizeAgentOverrideKey(id) === base)
+      return registered ?? base
+    }
+    const resolveModelRoute = async ({ categoryName, agent } = {}) => {
+      if (typeof categoryName === "string" && categoryName.trim()) {
+        const name = categoryName.trim()
+        const configured = userCategories && typeof userCategories === "object" ? userCategories[name]?.models_distribution : undefined
+        return {
+          target: `category:${name}`,
+          distribution: configured === "sequential" || configured === "round_robin" ? configured : modelsDistribution,
+        }
+      }
+      const canonical = await canonicalAgentIdentity(agent)
+      const configured = agentOverrideFor(agentOverrides, canonical)?.models_distribution
+      return {
+        target: `agent:${canonical}`,
+        distribution: configured === "sequential" || configured === "round_robin" ? configured : modelsDistribution,
+      }
+    }
     const chainDiagnosticFor = async ({ isCategoryTarget, category, agent, override }) => {
-      const target = isCategoryTarget ? `category:${category.name}` : `agent:${agent?.id ?? agent?.name ?? ""}`
+      const { target } = await resolveModelRoute({ categoryName: isCategoryTarget ? category.name : undefined, agent })
       const configKey = isCategoryTarget ? categoryConfigKeyFor(category.name) : agentConfigKeyFor(agent, override)
       let chain = isCategoryTarget ? declaredUserCategoryChain(category.name) : agentOverrideChain(override)
       if (isCategoryTarget && (!Array.isArray(chain) || chain.length === 0)) {
@@ -1235,17 +1311,8 @@ export default {
     // never silently on the global. The manifest is never consulted for models.
     const resolveDelegationModel = async (category, agent, requestedModel) => {
       const isCategoryTarget = typeof category?.name === "string" && category.name.length > 0
-      const target = isCategoryTarget ? `category:${category.name}` : `agent:${agent?.id ?? agent?.name ?? ""}`
+      const { target, distribution } = await resolveModelRoute({ categoryName: isCategoryTarget ? category.name : undefined, agent })
       const override = agentOverrideFor(agentOverrides, agent?.id ?? agent?.name)
-      const configuredCategory = isCategoryTarget && userCategories && typeof userCategories === "object"
-        ? userCategories[category.name]
-        : undefined
-      const configuredDistribution = isCategoryTarget
-        ? configuredCategory?.models_distribution
-        : override?.models_distribution
-      const distribution = configuredDistribution === "sequential" || configuredDistribution === "round_robin"
-        ? configuredDistribution
-        : modelsDistribution
       if (requestedModel !== undefined && requestedModel !== null && requestedModel !== "") {
         const pin = resolveExplicitPinForDelegation({
           pin: requestedModel,
@@ -1355,6 +1422,10 @@ export default {
       state.chain = chain
       state.model = model
       state.agent = agent
+      const categoryDescriptor = categoryChildSessions.get(sessionID)
+      const route = await resolveModelRoute({ categoryName: categoryDescriptor?.name, agent })
+      state.target = route.target
+      state.distribution = route.distribution
       // Remember the provider V2 selected for this session so the reactive path
       // (which has no request ref of its own) can stay on it too.
       if (typeof sameProviderAs === "string" && sameProviderAs) state.providerID = sameProviderAs
@@ -1375,7 +1446,7 @@ export default {
       if (state.attempts >= chain.length) return undefined
       const availableModels = await readAvailableModels()
       if (!availableModels) return undefined
-      const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs, excludeModels, allowedProviders })
+      const resolved = resolveFallbackModel({ chain, availableModels, currentModel: model, failedModels: state.failedModels, sameProviderAs, excludeModels, allowedProviders, distribution: state.distribution, target: state.target })
       if (resolved?.id && resolved.id !== model) {
         console.error(`[oh-my-rigel] Native V2 model fallback: session=${sessionID}; agent=${agent ?? "unknown"}; from=${model}; to=${resolved.id}; attempts=${state.attempts}/${chain.length}`)
       }
@@ -1456,8 +1527,15 @@ export default {
         // is a pre-selection boundary that accepts a `providerID`, so picking a
         // rung on another provider is a real fallback here, not a misroute.
         // `sameProviderAs` is deliberately omitted for this path.
+        // N56-b: reactive resolution reuses the canonical route stored on the
+        // session state at seed time, so `round_robin` shares one distributor
+        // cursor with the proactive routes and a category keeps its policy.
+        const categoryDescriptor = categoryChildSessions.get(sessionID)
+        const route = state.target && (state.distribution === "sequential" || state.distribution === "round_robin")
+          ? { target: state.target, distribution: state.distribution }
+          : await resolveModelRoute({ categoryName: categoryDescriptor?.name, agent: state.agent })
         const next = availableModels
-          ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels, excludeModels, allowedProviders })
+          ? resolveFallbackModel({ chain, availableModels, currentModel: state.model, failedModels, excludeModels, allowedProviders, distribution: route.distribution, target: route.target })
           : undefined
         console.error(`[oh-my-rigel] Native V2 reactive model fallback: session=${sessionID}; failed=${state.model ?? "unknown"}; attempts=${nextAttempt}/${chain.length}; next=${next?.id ?? "none"}`)
         // V2 ignores the `http.request` `body.model` rewrite (proven live), so the
@@ -1516,7 +1594,7 @@ export default {
     // rejected at V2 model resolution) still has a chain to walk. Without this,
     // `session.execution.failed` would arrive for an untracked session and the
     // reactive fallback could not act.
-    const seedChildFallback = (sessionID, { agent, model } = {}) => {
+    const seedChildFallback = async (sessionID, { agent, model } = {}, agentIdentity) => {
       if (typeof sessionID !== "string" || !sessionID) return
       const chain = explicitChainFor(sessionID, agent)
       if (!Array.isArray(chain) || chain.length === 0) return
@@ -1525,6 +1603,10 @@ export default {
       if (typeof model?.id === "string" && model.id && !isModelExcluded(model, excludeModels) && isModelProviderAllowed(model, allowedProviders)) state.model = model.id
       if (typeof agent === "string" && agent) state.agent = agent
       if (typeof model?.providerID === "string" && model.providerID) state.providerID = model.providerID
+      const categoryDescriptor = categoryChildSessions.get(sessionID)
+      const route = await resolveModelRoute({ categoryName: categoryDescriptor?.name, agent: agentIdentity ?? agent })
+      state.target = route.target
+      state.distribution = route.distribution
       sessionFallback.set(sessionID, state)
     }
     const directoryInstructions = createDirectoryInstructionStore({ directory: location.directory })
@@ -1694,7 +1776,7 @@ export default {
                   chain: category.fallbackChain,
                 })
               }
-              seedChildFallback(sessionID, child)
+              await seedChildFallback(sessionID, child, agent)
               // EVERY child this seam creates is reported to the tool: a client
               // fallback can create a child whose prompt then fails, and that child
               // exists although the caller never receives its id. Reporting it here is
@@ -1914,7 +1996,7 @@ export default {
             background: true,
             model: startModel,
             parentSessionID: descriptor.parentSessionID,
-            onChildSession: (sessionID, child) => {
+            onChildSession: async (sessionID, child) => {
               onSession(sessionID, child?.model)
               childSessionIDs.add(sessionID)
               if (startCategory) {
@@ -1924,7 +2006,7 @@ export default {
                   chain: startCategory.fallbackChain,
                 })
               }
-              seedChildFallback(sessionID, child)
+              await seedChildFallback(sessionID, child, descriptor.agent)
             },
           })
           return { sessionID: delegated.sessionID }
@@ -1967,6 +2049,9 @@ export default {
     // the reactive context-limit recovery and the preemptive trigger, so a
     // session never holds two admitted `session.compact` requests at once.
     const compactionIncident = createNativeCompactionIncidentRegistry()
+    // N20: the compaction-in-flight gate is a separate 900 s registry; the
+    // admission incident above keeps its 60 s self-heal.
+    const compactionInFlight = createNativeCompactionInFlightGate()
     const contextLimitRecovery = createNativeContextLimitRecovery({ session: context.session, incident: compactionIncident })
     const idleGate = createNativeIdleGate()
     const idleContinuations = createNativeIdleContinuations({
@@ -2026,6 +2111,7 @@ export default {
     sessionState.registerStore({ clear: (sessionID) => { childSessionIDs.delete(sessionID) } })
     sessionState.registerStore({ clear: (sessionID) => skillMcpManager.disconnectSession(sessionID) })
     sessionState.registerStore({ clear: (sessionID) => contextLimitRecovery.clear(sessionID) })
+    sessionState.registerStore({ clear: (sessionID) => compactionInFlight.clear(sessionID) })
     sessionState.registerStore({ clear: (sessionID) => idleGate.clear(sessionID) })
     sessionState.registerStore({ clear: (sessionID) => idleContinuations.clear(sessionID) })
     // A deleted session releases its stop-continuation flag.
@@ -2177,6 +2263,7 @@ export default {
       "session.compacted",
       "session.compaction.started",
       "session.compaction.ended",
+      "session.compaction.failed",
       "session.next.compaction.started",
       "session.next.compaction.ended",
     ])
@@ -2188,8 +2275,23 @@ export default {
             const sessionID = event?.sessionID ?? event?.data?.sessionID ?? event?.data?.session?.id ?? event?.properties?.sessionID
             const recoveryEvent = typeof sessionID === "string" && (event.type === "session.execution.failed" || event.type === "session.error")
             if (recoveryEvent) openClaim(event, sessionID)
+            // N20: arm before the recovery handler and close before the reactive
+            // fallback below. `session.idle` never closes it; an execution
+            // failure never closes it either.
+            if (typeof sessionID === "string") compactionInFlight.observeEvent({ ...event, sessionID })
+            // N20 + #11(B): one event-aware suppression decision per event,
+            // computed right after observing it and before the context-limit
+            // recovery handler. A failure in the compaction lane must reach
+            // neither the recovery (`session.compact`) nor the reactive
+            // fallback; both share this single decision, so the latch is
+            // consumed once per event, never once per handler.
+            const compactionLane = typeof sessionID === "string"
+              && compactionInFlight.suppressesFailureEvent(
+                { ...event, sessionID },
+                { retryInFlight: quotaContinue.isFailureInFlight(sessionID) },
+              )
             await claudeCodeHooks?.handleEvent?.({ ...event, sessionID })
-            await contextLimitRecovery.handle({ ...event, sessionID })
+            if (!compactionLane) await contextLimitRecovery.handle({ ...event, sessionID })
             // OpenClaw outbound rides the SAME shared subscription. V2's
             // session-start and session-end raw events map to the V1 hook keys;
             // the stop edge is the normalized idle below (`session.idle` is not
@@ -2283,7 +2385,13 @@ export default {
             // failed for that session, so the next request resolves the next
             // reachable rung. Independent of the background-handoff wake.
             if (typeof sessionID === "string" && (event.type === "session.execution.failed" || event.type === "session.error")) {
-              const outcome = await applyReactiveFallback(sessionID, event)
+              // N20: while a compaction is in flight (or for the single paired
+              // failure right after it failed) the reactive owner keeps the
+              // claim as `retry-owned` instead of switching models or continuing,
+              // so N18 never authorizes a competing background relaunch.
+              const outcome = compactionLane
+                ? { kind: "compaction-in-flight" }
+                : await applyReactiveFallback(sessionID, event)
               settleClaim(event, outcome.kind === "declined" ? "declined" : "retry-owned")
             }
             // Task 15: a monitor's PTY exit is observed here so its record
@@ -2538,7 +2646,7 @@ export default {
               parentSessionID,
               signal,
               abortChild: abortChildSession,
-              onChildSession: (sessionID, child) => {
+              onChildSession: async (sessionID, child) => {
                 childSessionIDs.add(sessionID)
                 if (category) {
                   categoryChildSessions.set(sessionID, {
@@ -2547,7 +2655,7 @@ export default {
                     chain: category.fallbackChain,
                   })
                 }
-                seedChildFallback(sessionID, child)
+                await seedChildFallback(sessionID, child, agent)
               },
             })
             return taskResult(delegated)
@@ -2942,6 +3050,9 @@ export default {
         // entries) can be repaired by the post-compaction restore. Then inject
         // the compaction context exactly as before.
         if (typeof event?.sessionID === "string") {
+          // N20: the compaction hook itself arms the in-flight gate, alongside
+          // the `session.compaction.started` event.
+          compactionInFlight.arm(event.sessionID)
           try {
             await compactionTodoPreserver.capture(event.sessionID)
           } catch (error) {

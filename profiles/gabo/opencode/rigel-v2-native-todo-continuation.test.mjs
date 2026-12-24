@@ -642,3 +642,23 @@ describe("#given the todo-continuation enforcer", () => {
     })
   })
 })
+
+describe("#given a compaction failure followed by the paired execution failure", () => {
+  test("#when session.compaction.failed arrives #then the guard arms and handleIdle skips", async () => {
+    const { enforcer, dispatches } = harness()
+    await enforcer.onEvent({ type: "session.compaction.failed", sessionID: SESSION })
+
+    expect(enforcer.isCompactionGuardActive(SESSION)).toBe(true)
+    expect(await enforcer.handleIdle(SESSION)).toEqual({ action: "skip", reason: "compaction guard active" })
+    expect(dispatches).toEqual([])
+  })
+
+  test("#when session.execution.failed arrives during that compaction window #then no continue is dispatched", async () => {
+    const { enforcer, dispatches } = harness()
+    await enforcer.onEvent({ type: "session.compaction.failed", sessionID: SESSION })
+    await enforcer.onEvent({ type: "session.execution.failed", sessionID: SESSION, error: { message: "provider failed" } })
+
+    expect(await enforcer.handleIdle(SESSION)).toEqual({ action: "skip", reason: "compaction guard active" })
+    expect(dispatches).toEqual([])
+  })
+})
