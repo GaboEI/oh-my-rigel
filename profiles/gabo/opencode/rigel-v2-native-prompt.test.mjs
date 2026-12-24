@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test"
 import { callableAgents } from "./rigel-v2-native-core.mjs"
 import { createKeywordState } from "./rigel-v2-keyword-state.mjs"
 import { createNativeContextHook, createNativeModelRequestHook, createNativeRequestHook, formatDelegationRoster, reasoningEffortFromThinking } from "./rigel-v2-native-prompt.mjs"
+import { REFUSAL_IS_FINAL_RULE } from "./rigel-v2-native-refusal-rule.mjs"
 import { createNativeContextCollector, createNativeContextMessageConsumer } from "./rigel-v2-context-collector.mjs"
 
 test("context hook adds root roster to system and agent tuning to options", async () => {
@@ -1178,4 +1179,45 @@ test("context hook never injects the update notice into a delegated child sessio
 
   // then
   expect(event.system.some((part) => part?.text?.includes("<rigel-native-update-notice>"))).toBe(false)
+})
+
+test("context hook injects the refusal rule once per frame for root, child, and repeated invocation", async () => {
+  // given
+  const makeHook = (isRootSession) => createNativeContextHook({
+    getDelegationRoster: async () => [{ name: "explore", mode: "subagent" }],
+    isRootSession,
+  })
+  const makeEvent = (sessionID) => ({
+    sessionID,
+    agent: "Sisyphus - ultraworker",
+    model: { providerID: "openai", modelID: "gpt-6" },
+    system: [{ type: "text", text: "base" }],
+    messages: [{ role: "user", content: "work" }],
+    options: {},
+  })
+  const occurrences = (event) => event.system
+    .map((part) => (typeof part?.text === "string" ? part.text : ""))
+    .join("\n")
+    .split(REFUSAL_IS_FINAL_RULE).length - 1
+
+  // when: root session
+  const rootHook = makeHook(async () => true)
+  const rootEvent = makeEvent("ses_refusal_root")
+  await rootHook(rootEvent)
+  // then: rule present exactly once and existing system parts are kept
+  expect(occurrences(rootEvent)).toBe(1)
+  expect(rootEvent.system.some((part) => part?.text === "base")).toBe(true)
+
+  // when: delegated child session
+  const childHook = makeHook(async () => false)
+  const childEvent = makeEvent("ses_refusal_child")
+  await childHook(childEvent)
+  // then: child receives the rule exactly once too
+  expect(occurrences(childEvent)).toBe(1)
+
+  // when: root hook runs again on the same frame
+  await rootHook(rootEvent)
+  // then: the rule is rebuilt rather than accumulated
+  expect(occurrences(rootEvent)).toBe(1)
+  expect(rootEvent.system.some((part) => part?.text === "base")).toBe(true)
 })

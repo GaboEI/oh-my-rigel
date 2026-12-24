@@ -12,6 +12,7 @@ import {
 import { buildReasoningOptions, reasoningEffortFromThinking } from "./rigel-v2-native-reasoning-options.mjs"
 import { createSisyphusPromptReconciler } from "./rigel-v2-native-sisyphus-prompt.mjs"
 import { GPT_EDIT_GUIDANCE_MARKER, gptEditGuidanceBlock } from "./rigel-v2-native-gpt-edit-guidance.mjs"
+import { applyRefusalRuleToSystem } from "./rigel-v2-native-refusal-rule.mjs"
 
 export { reasoningEffortFromThinking }
 
@@ -231,6 +232,11 @@ export function createNativeContextHook({
     : undefined
   return async (event) => {
     if (!event || typeof event !== "object") return
+    // Upstream parity (#14186/#14219): every frame - root or child - carries
+    // the refusal rule once. Rebuilt here before the root-session gate so the
+    // later system reconstruction keeps the part and repeated passes replace
+    // it instead of accumulating copies.
+    event.system = applyRefusalRuleToSystem(event.system)
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : undefined
     const agentName = typeof event.agent === "string" ? event.agent : undefined
     const modelID = typeof event.model?.modelID === "string"
