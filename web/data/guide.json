@@ -291,8 +291,8 @@
       "id": "rigel-v2:get-local-version",
       "surface": "rigel-v2",
       "name": "get-local-version",
-      "queHace": "Compara la versión en marcha con la publicada.",
-      "queToca": "Lee la versión local y la remota; no cambia nada."
+      "queHace": "Informa la versión local de Rigel V2 en el laboratorio, sin consultar publicaciones remotas.",
+      "queToca": "Solo lee la versión local; no hace consultas de red ni modifica estado."
     },
     {
       "id": "rigel-v2:doctor",
@@ -306,7 +306,7 @@
       "surface": "rigel-v2",
       "name": "install",
       "queHace": "Instala o refresca la superficie Rigel V2 para una plataforma.",
-      "queToca": "Con --platform opencode solo refresca el runtime dentro del laboratorio aislado (opencode-v2-lab); rechaza mover la instalación fuera de él. No es la ruta pública: esa es script/agent/setup.sh más rigel-v2-user-install.mjs install --version 1. Las plataformas codex y native delegan en sus instaladores."
+      "queToca": "Con --platform opencode solo refresca el runtime dentro del laboratorio aislado (opencode-v2-lab); rechaza mover la instalación fuera de él. No es la ruta pública: esa es script/agent/setup.sh más rigel-v2-user-install.mjs install --version 1. Las plataformas codex y native delegan en sus instaladores. Las actualizaciones de Rigel se hacen desde el repositorio propio con rigel-update."
     },
     {
       "id": "rigel-v2:uninstall",

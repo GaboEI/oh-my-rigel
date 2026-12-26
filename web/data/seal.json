@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "productVersion": "5.1.10",
+  "productVersion": "1.0.0-beta.0",
   "baselineCommit": "de96488614d9117bc078390decf81cb9690e4be1",
   "algorithm": "sha256",
   "canonical": "sorted-keys-json",
@@ -13,5 +13,5 @@
     "guide.json",
     "i18n/guide.en.json"
   ],
-  "dataSha256": "12dbdd6c7754aad94326e684f1fc9904c578a7b49c72b6b8a8aeed788b3a8550"
+  "dataSha256": "ae44e987bea9779d062029a47a1683262a6a5db54150d9ed257622c2ca88d9d9"
 }

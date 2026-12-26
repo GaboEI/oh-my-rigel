@@ -4218,10 +4218,10 @@
       "areaSlug": "interfaz-de-comandos-panel-y-diagnostico",
       "estado": "activada",
       "v2": "migrada",
-      "que_es": "Muestra la versión actual y si hay una nueva.",
+      "que_es": "Informa la versión local de Rigel V2 sin comprobar publicaciones remotas.",
       "como_se_activa": "Cuando ejecutas la orden correspondiente.",
-      "como_se_usa": "Terminal — `omo version` muestra la versión; `omo get-local-version` muestra la instalada y comprueba si hay una nueva.",
-      "cuando_sirve": "Antes de reportar un problema, confirmas tu versión y si ya hay actualización que la resuelva.",
+      "como_se_usa": "Terminal: `rigel-v2 version` imprime la versión del producto y, en el laboratorio, `rigel-v2 get-local-version` informa solo la versión local; no consulta el registro del padre. La actualización de Rigel se hace desde el repositorio propio con `rigel-update`.",
+      "cuando_sirve": "Antes de reportar un problema, confirmas tu versión local; la actualización de Rigel se hace desde el repositorio propio con `rigel-update`.",
       "url": "/catalogo/version-y-actualizacion/",
       "modo_de_activacion": "Terminal",
       "requisitos": {
@@ -4237,15 +4237,15 @@
       "ejemplos": {
         "procedencia": "derivado",
         "valor": [
-          "Antes de reportar un problema, confirmas tu versión y si ya hay actualización que la resuelva."
+          "Antes de reportar un problema, confirmas tu versión local sin consultar el registro del padre."
         ],
         "fuente": "catálogo: columna «Cuándo te sirve»"
       },
       "comandos": {
         "procedencia": "derivado",
         "valor": [
-          "omo get-local-version",
-          "omo version"
+          "rigel-v2 version",
+          "rigel-v2 get-local-version"
         ],
         "fuente": "catálogo: celdas «Cómo la usas»/«Cómo se activa»; verificado contra el CLI real"
       },
@@ -4267,10 +4267,10 @@
       "areaSlug": "interfaz-de-comandos-panel-y-diagnostico",
       "estado": "activada",
       "v2": "adaptada",
-      "que_es": "Instala, actualiza, revierte y desinstala el producto.",
+      "que_es": "Instala, actualiza, revierte y desinstala Rigel V2 desde el repositorio propio.",
       "como_se_activa": "Cuando ejecutas las órdenes correspondientes.",
-      "como_se_usa": "Terminal — la instalación oficial es el instalador en una línea del proyecto (`curl -fsSL https://get.omo.dev/install.sh &#124; bash` en Linux, macOS o WSL; su equivalente en PowerShell para Windows) o la variante con Bun `bunx oh-my-openagent install`; la desinstalación tiene su comando de desinstalación/limpieza (`uninstall` o `cleanup`).",
-      "cuando_sirve": "Estrenas computadora: una línea y el producto queda instalado con todo verificado; si cambias de idea, se retira limpio.",
+      "como_se_usa": "Terminal: la instalación de Rigel parte del repositorio propio con `script/agent/setup.sh` y `node profiles/gabo/rigel-v2-user-install.mjs install --version 1`; la actualización, reversión y desinstalación usan `rigel-update` y el mismo instalador de ciclo de vida.",
+      "cuando_sirve": "Estrenas computadora o actualizas Rigel: partes del repositorio propio y el producto queda instalado; si cambias de idea, se retira limpio.",
       "url": "/catalogo/instalacion-y-desinstalacion/",
       "modo_de_activacion": "Terminal",
       "requisitos": {
@@ -4286,17 +4286,14 @@
       "ejemplos": {
         "procedencia": "derivado",
         "valor": [
-          "Estrenas computadora: una línea y el producto queda instalado con todo verificado; si cambias de idea, se retira limpio."
+          "Partes del repositorio propio: el producto queda instalado y verificado; si cambias de idea, se retira limpio."
         ],
         "fuente": "catálogo: columna «Cuándo te sirve»"
       },
       "comandos": {
         "procedencia": "derivado",
-        "valor": [
-          "get.omo.dev/install.sh",
-          "oh-my-openagent install"
-        ],
-        "fuente": "catálogo: celdas «Cómo la usas»/«Cómo se activa»; verificado contra el CLI real"
+        "valor": [],
+        "fuente": "catálogo: celdas «Cómo la usas»/«Cómo se activa»; ruta pública de Rigel sin comandos del padre"
       },
       "version_desde": {
         "procedencia": "no_consta",
@@ -4830,10 +4827,10 @@
       "areaSlug": "seguimiento-del-funcionamiento-y-actualizaciones",
       "estado": "activada",
       "v2": "adaptada",
-      "que_es": "Comprueba si hay una versión nueva, una vez al día.",
-      "como_se_activa": "Se puede apagar.",
-      "como_se_usa": "Automático — al empezar la sesión mira si hay versión nueva, como mucho una vez al día, y te lo muestra al arrancar. Ajuste — se apaga en el apartado de actualizaciones de tu configuración (`auto_update`).",
-      "cuando_sirve": "Te enteras de que hay versión nueva sin visitar nada; si te estorba el aviso, lo apagas y punto.",
+      "que_es": "Comprobaba si había una versión nueva; en Rigel V2 queda neutralizado y no consulta el registro del padre.",
+      "como_se_activa": "Automático; sin consulta remota en Rigel V2.",
+      "como_se_usa": "Automático: en Rigel V2 no se consulta ningún registro remoto del padre ni se muestra aviso de actualización por defecto. La actualización de Rigel se hace desde el repositorio propio con `rigel-update`.",
+      "cuando_sirve": "Te enterabas de que había versión nueva sin visitar nada; en Rigel V2 ese aviso del padre se retiró y la actualización se gestiona con `rigel-update`.",
       "url": "/catalogo/aviso-de-nueva-version/",
       "modo_de_activacion": "Automático",
       "requisitos": {
@@ -4844,14 +4841,14 @@
       "valores_por_defecto": {
         "procedencia": "derivado",
         "valor": [
-          "Automático — al empezar la sesión mira si hay versión nueva, como mucho una vez al día, y te lo muestra al arrancar."
+          "En Rigel V2 por defecto solo informa la versión local: no consulta el registro del padre ni muestra aviso."
         ],
         "fuente": "catálogo: celdas «Cómo se activa»/«Cómo la usas»"
       },
       "ejemplos": {
         "procedencia": "derivado",
         "valor": [
-          "Te enteras de que hay versión nueva sin visitar nada; si te estorba el aviso, lo apagas y punto."
+          "Antes de actualizar Rigel, consultas la versión local; la actualización se hace desde el repositorio propio con `rigel-update`."
         ],
         "fuente": "catálogo: columna «Cuándo te sirve»"
       },
