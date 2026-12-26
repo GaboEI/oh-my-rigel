@@ -12,7 +12,7 @@
  * before returning text so the host produces a real client tool-result.
  *
  * Usage (inside run-isolated-command, or directly):
- *   node profiles/gabo/run-isolated-command.mjs -- node profiles/gabo/qa-v2-n44-tool-result-terminal.mjs --runtime-source /home/gabodev/.local/share/oh-my-rigel/versions/2.20261222.1
+ *   node profiles/gabo/run-isolated-command.mjs -- node profiles/gabo/qa-v2-n44-tool-result-terminal.mjs --runtime-source <installed-rigel-version-runtime-dir>
  *   node profiles/gabo/qa-v2-n44-tool-result-terminal.mjs
  */
 import childProcess from "node:child_process"

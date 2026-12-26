@@ -26,6 +26,7 @@
     "coding-agent-sessions": { "funcion": "Finds, reads and reconstructs local coding-agent sessions.", "uso": "Use it to search past conversations, transcripts or runs and recover what an earlier session did." },
     "data-scientist": { "funcion": "Processes and analyzes data with resident engines (DuckDB, Polars).", "uso": "Use it for CSV, parquet or JSON, grouping, time series, cleaning or plots." },
     "debugging": { "funcion": "Runs a hypothesis-driven debugging loop in any language or binary.", "uso": "Use it for hangs, silent failures, wrong responses, memory leaks or reverse engineering." },
+    "eval-integrity": { "funcion": "Audits whether an evaluation, metric, A/B test or LLM-judge claim is backed by independent trustworthy evidence.", "uso": "Use it when the question is whether the measurement or comparison is reliable; not to implement the study or review code." },
     "frontend": { "funcion": "Builds, styles and polishes web UI and UX.", "uso": "Use it for any page, component, layout, animation or visual-quality task." },
     "git-master": { "funcion": "Handles git work: atomic commits, rebase, squash, blame, bisect and reflog.", "uso": "Use it when a commit or a history investigation is needed; not for ordinary code edits." },
     "init-deep": { "funcion": "Initializes a hierarchical AGENTS.md knowledge base for a project.", "uso": "Use it when a repository needs its structure, commands and conventions documented for agents." },

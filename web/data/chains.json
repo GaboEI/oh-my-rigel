@@ -6,8 +6,460 @@
   },
   "agents": [
     {
-      "id": "sisyphus",
+      "id": "atlas",
       "order": 0,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-sonnet-5",
+          "variant": null
+        },
+        {
+          "order": 1,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "kimi-k3",
+          "variant": null
+        },
+        {
+          "order": 2,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "medium"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "minimax-m3",
+          "variant": null
+        },
+        {
+          "order": 4,
+          "providers": [
+            "minimax-coding-plan",
+            "minimax-cn-coding-plan"
+          ],
+          "model": "MiniMax-M3",
+          "variant": null
+        },
+        {
+          "order": 5,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "minimax-m2.7",
+          "variant": null
+        }
+      ]
+    },
+    {
+      "id": "explore",
+      "order": 1,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "kimi-for-coding"
+          ],
+          "model": "kimi-for-coding-highspeed",
+          "variant": "off"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "openai",
+            "chatgpt-subscription"
+          ],
+          "model": "gpt-6-luna-fast",
+          "variant": "low"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "deepseek"
+          ],
+          "model": "deepseek-flash",
+          "variant": "max"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "opencode-go",
+            "bailian-coding-plan"
+          ],
+          "model": "qwen3.7-plus",
+          "variant": null
+        },
+        {
+          "order": 4,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "minimax-m2.7",
+          "variant": null
+        },
+        {
+          "order": 5,
+          "providers": [
+            "anthropic",
+            "github-copilot"
+          ],
+          "model": "claude-haiku-4-5",
+          "variant": null
+        }
+      ]
+    },
+    {
+      "id": "hephaestus",
+      "order": 2,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "gpt-6-sol",
+          "variant": "medium"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "medium"
+        }
+      ]
+    },
+    {
+      "id": "librarian",
+      "order": 3,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "kimi-for-coding"
+          ],
+          "model": "kimi-for-coding-highspeed",
+          "variant": "off"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "openai",
+            "chatgpt-subscription"
+          ],
+          "model": "gpt-6-luna-fast",
+          "variant": "low"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "deepseek"
+          ],
+          "model": "deepseek-flash",
+          "variant": "max"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "opencode-go",
+            "bailian-coding-plan"
+          ],
+          "model": "qwen3.7-plus",
+          "variant": null
+        },
+        {
+          "order": 4,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "minimax-m2.7",
+          "variant": null
+        },
+        {
+          "order": 5,
+          "providers": [
+            "anthropic",
+            "github-copilot"
+          ],
+          "model": "claude-haiku-4-5",
+          "variant": null
+        }
+      ]
+    },
+    {
+      "id": "metis",
+      "order": 4,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-fable-5-2",
+          "variant": "max"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-fable-5-1",
+          "variant": "max"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "max"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "opencode-go",
+            "kimi-for-coding",
+            "moonshotai",
+            "opencode"
+          ],
+          "model": "kimi-k3",
+          "variant": "max"
+        }
+      ]
+    },
+    {
+      "id": "momus",
+      "order": 5,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "openai",
+            "chatgpt-subscription"
+          ],
+          "model": "gpt-6-astra",
+          "variant": "xhigh"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "github-copilot"
+          ],
+          "model": "gpt-6-astra",
+          "variant": "high"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "opencode"
+          ],
+          "model": "gpt-6-astra",
+          "variant": "high"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "max"
+        },
+        {
+          "order": 4,
+          "providers": [
+            "google",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "gemini-3.1-pro",
+          "variant": "high"
+        },
+        {
+          "order": 5,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "glm-5.2",
+          "variant": null
+        }
+      ]
+    },
+    {
+      "id": "multimodal-looker",
+      "order": 6,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "opencode"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "low"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "kimi-k3",
+          "variant": null
+        },
+        {
+          "order": 2,
+          "providers": [
+            "zai-coding-plan"
+          ],
+          "model": "glm-4.6v",
+          "variant": null
+        },
+        {
+          "order": 3,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "gpt-6-luna",
+          "variant": null
+        }
+      ]
+    },
+    {
+      "id": "oracle",
+      "order": 7,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "opencode"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "xhigh"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "github-copilot"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "high"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "google",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "gemini-3.1-pro",
+          "variant": "high"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "max"
+        },
+        {
+          "order": 4,
+          "providers": [
+            "opencode-go"
+          ],
+          "model": "glm-5.2",
+          "variant": null
+        }
+      ]
+    },
+    {
+      "id": "prometheus",
+      "order": 8,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-fable-5-2",
+          "variant": "xhigh"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-fable-5-1",
+          "variant": "xhigh"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "anthropic",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "max"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "opencode-go",
+            "kimi-for-coding",
+            "moonshotai",
+            "opencode"
+          ],
+          "model": "kimi-k3",
+          "variant": "max"
+        }
+      ]
+    },
+    {
+      "id": "sisyphus",
+      "order": 9,
       "rungs": [
         {
           "order": 0,
@@ -62,438 +514,6 @@
             "opencode"
           ],
           "model": "big-pickle",
-          "variant": null
-        }
-      ]
-    },
-    {
-      "id": "hephaestus",
-      "order": 1,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gpt-6-sol",
-          "variant": "medium"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "medium"
-        }
-      ]
-    },
-    {
-      "id": "prometheus",
-      "order": 2,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-fable-5-1",
-          "variant": "xhigh"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-opus-5-5",
-          "variant": "max"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "opencode-go",
-            "kimi-for-coding",
-            "moonshotai",
-            "opencode"
-          ],
-          "model": "kimi-k3",
-          "variant": "max"
-        }
-      ]
-    },
-    {
-      "id": "oracle",
-      "order": 3,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "opencode"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "xhigh"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "github-copilot"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "high"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "google",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gemini-3.1-pro",
-          "variant": "high"
-        },
-        {
-          "order": 3,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-opus-5-5",
-          "variant": "max"
-        },
-        {
-          "order": 4,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "glm-5.2",
-          "variant": null
-        }
-      ]
-    },
-    {
-      "id": "librarian",
-      "order": 4,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "kimi-for-coding"
-          ],
-          "model": "kimi-for-coding-highspeed",
-          "variant": "off"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "openai",
-            "chatgpt-subscription"
-          ],
-          "model": "gpt-6-luna-fast",
-          "variant": "low"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "deepseek"
-          ],
-          "model": "deepseek-flash",
-          "variant": "max"
-        },
-        {
-          "order": 3,
-          "providers": [
-            "opencode-go",
-            "bailian-coding-plan"
-          ],
-          "model": "qwen3.7-plus",
-          "variant": null
-        },
-        {
-          "order": 4,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "minimax-m2.7",
-          "variant": null
-        },
-        {
-          "order": 5,
-          "providers": [
-            "anthropic",
-            "github-copilot"
-          ],
-          "model": "claude-haiku-4-5",
-          "variant": null
-        }
-      ]
-    },
-    {
-      "id": "explore",
-      "order": 5,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "kimi-for-coding"
-          ],
-          "model": "kimi-for-coding-highspeed",
-          "variant": "off"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "openai",
-            "chatgpt-subscription"
-          ],
-          "model": "gpt-6-luna-fast",
-          "variant": "low"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "deepseek"
-          ],
-          "model": "deepseek-flash",
-          "variant": "max"
-        },
-        {
-          "order": 3,
-          "providers": [
-            "opencode-go",
-            "bailian-coding-plan"
-          ],
-          "model": "qwen3.7-plus",
-          "variant": null
-        },
-        {
-          "order": 4,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "minimax-m2.7",
-          "variant": null
-        },
-        {
-          "order": 5,
-          "providers": [
-            "anthropic",
-            "github-copilot"
-          ],
-          "model": "claude-haiku-4-5",
-          "variant": null
-        }
-      ]
-    },
-    {
-      "id": "multimodal-looker",
-      "order": 6,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "opencode"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "low"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "kimi-k3",
-          "variant": null
-        },
-        {
-          "order": 2,
-          "providers": [
-            "zai-coding-plan"
-          ],
-          "model": "glm-4.6v",
-          "variant": null
-        },
-        {
-          "order": 3,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gpt-5-nano",
-          "variant": null
-        }
-      ]
-    },
-    {
-      "id": "metis",
-      "order": 7,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-fable-5-1",
-          "variant": "max"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-opus-5-5",
-          "variant": "max"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "opencode-go",
-            "kimi-for-coding",
-            "moonshotai",
-            "opencode"
-          ],
-          "model": "kimi-k3",
-          "variant": "max"
-        }
-      ]
-    },
-    {
-      "id": "momus",
-      "order": 8,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "openai",
-            "chatgpt-subscription"
-          ],
-          "model": "gpt-6-astra",
-          "variant": "xhigh"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "github-copilot"
-          ],
-          "model": "gpt-6-astra",
-          "variant": "high"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "opencode"
-          ],
-          "model": "gpt-6-astra",
-          "variant": "high"
-        },
-        {
-          "order": 3,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-opus-5-5",
-          "variant": "max"
-        },
-        {
-          "order": 4,
-          "providers": [
-            "google",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gemini-3.1-pro",
-          "variant": "high"
-        },
-        {
-          "order": 5,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "glm-5.2",
-          "variant": null
-        }
-      ]
-    },
-    {
-      "id": "atlas",
-      "order": 9,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "anthropic",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-sonnet-5",
-          "variant": null
-        },
-        {
-          "order": 1,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "kimi-k3",
-          "variant": null
-        },
-        {
-          "order": 2,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "medium"
-        },
-        {
-          "order": 3,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "minimax-m3",
-          "variant": null
-        },
-        {
-          "order": 4,
-          "providers": [
-            "minimax-coding-plan",
-            "minimax-cn-coding-plan"
-          ],
-          "model": "MiniMax-M3",
-          "variant": null
-        },
-        {
-          "order": 5,
-          "providers": [
-            "opencode-go"
-          ],
-          "model": "minimax-m2.7",
           "variant": null
         }
       ]
@@ -569,7 +589,7 @@
   ],
   "categories": [
     {
-      "id": "visual-engineering",
+      "id": "artistry",
       "order": 0,
       "rungs": [
         {
@@ -580,7 +600,7 @@
             "github-copilot",
             "opencode"
           ],
-          "model": "claude-fable-5-1",
+          "model": "claude-fable-5-2",
           "variant": "max"
         },
         {
@@ -591,11 +611,22 @@
             "github-copilot",
             "opencode"
           ],
-          "model": "claude-opus-5-5",
+          "model": "claude-fable-5-1",
           "variant": "max"
         },
         {
           "order": 2,
+          "providers": [
+            "anthropic",
+            "anthropic-api",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "max"
+        },
+        {
+          "order": 3,
           "providers": [
             "kimi-for-coding",
             "moonshotai",
@@ -608,62 +639,19 @@
       ]
     },
     {
-      "id": "ultrabrain",
+      "id": "deep-high",
       "order": 1,
       "rungs": [
         {
           "order": 0,
           "providers": [
             "openai",
-            "chatgpt-subscription"
-          ],
-          "model": "gpt-6-astra",
-          "variant": "max"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "github-copilot"
-          ],
-          "model": "gpt-6-astra",
-          "variant": "max"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "openai",
             "chatgpt-subscription",
+            "github-copilot",
             "opencode"
           ],
           "model": "gpt-6-astra",
-          "variant": "max"
-        },
-        {
-          "order": 3,
-          "providers": [
-            "openai",
-            "chatgpt-subscription"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "max"
-        },
-        {
-          "order": 4,
-          "providers": [
-            "github-copilot"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "max"
-        },
-        {
-          "order": 5,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "opencode"
-          ],
-          "model": "gpt-5.6-sol",
-          "variant": "max"
+          "variant": "high"
         }
       ]
     },
@@ -712,64 +700,8 @@
       ]
     },
     {
-      "id": "deep-high",
-      "order": 3,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "openai",
-            "chatgpt-subscription",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "gpt-6-astra",
-          "variant": "high"
-        }
-      ]
-    },
-    {
-      "id": "artistry",
-      "order": 4,
-      "rungs": [
-        {
-          "order": 0,
-          "providers": [
-            "anthropic",
-            "anthropic-api",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-fable-5-1",
-          "variant": "max"
-        },
-        {
-          "order": 1,
-          "providers": [
-            "anthropic",
-            "anthropic-api",
-            "github-copilot",
-            "opencode"
-          ],
-          "model": "claude-opus-5-5",
-          "variant": "max"
-        },
-        {
-          "order": 2,
-          "providers": [
-            "kimi-for-coding",
-            "moonshotai",
-            "opencode-go",
-            "opencode"
-          ],
-          "model": "kimi-k3",
-          "variant": "max"
-        }
-      ]
-    },
-    {
       "id": "quick",
-      "order": 5,
+      "order": 3,
       "rungs": [
         {
           "order": 0,
@@ -847,6 +779,103 @@
           ],
           "model": "mimo-v2.6-flash",
           "variant": "low"
+        }
+      ]
+    },
+    {
+      "id": "ultrabrain",
+      "order": 4,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "openai",
+            "chatgpt-subscription"
+          ],
+          "model": "gpt-6-astra",
+          "variant": "max"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "github-copilot"
+          ],
+          "model": "gpt-6-astra",
+          "variant": "max"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "opencode"
+          ],
+          "model": "gpt-6-astra",
+          "variant": "max"
+        },
+        {
+          "order": 3,
+          "providers": [
+            "openai",
+            "chatgpt-subscription"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "max"
+        },
+        {
+          "order": 4,
+          "providers": [
+            "github-copilot"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "max"
+        },
+        {
+          "order": 5,
+          "providers": [
+            "openai",
+            "chatgpt-subscription",
+            "opencode"
+          ],
+          "model": "gpt-5.6-sol",
+          "variant": "max"
+        }
+      ]
+    },
+    {
+      "id": "unspecified-high",
+      "order": 5,
+      "rungs": [
+        {
+          "order": 0,
+          "providers": [
+            "anthropic",
+            "anthropic-api",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "medium"
+        },
+        {
+          "order": 1,
+          "providers": [
+            "zai-coding-plan",
+            "opencode-go"
+          ],
+          "model": "glm-5.3",
+          "variant": "max"
+        },
+        {
+          "order": 2,
+          "providers": [
+            "kimi-for-coding",
+            "moonshotai",
+            "opencode-go",
+            "opencode"
+          ],
+          "model": "kimi-k3",
+          "variant": "max"
         }
       ]
     },
@@ -938,7 +967,7 @@
       ]
     },
     {
-      "id": "unspecified-high",
+      "id": "visual-engineering",
       "order": 7,
       "rungs": [
         {
@@ -949,20 +978,33 @@
             "github-copilot",
             "opencode"
           ],
-          "model": "claude-opus-5-5",
-          "variant": "medium"
+          "model": "claude-fable-5-2",
+          "variant": "max"
         },
         {
           "order": 1,
           "providers": [
-            "zai-coding-plan",
-            "opencode-go"
+            "anthropic",
+            "anthropic-api",
+            "github-copilot",
+            "opencode"
           ],
-          "model": "glm-5.3",
+          "model": "claude-fable-5-1",
           "variant": "max"
         },
         {
           "order": 2,
+          "providers": [
+            "anthropic",
+            "anthropic-api",
+            "github-copilot",
+            "opencode"
+          ],
+          "model": "claude-opus-5-5",
+          "variant": "max"
+        },
+        {
+          "order": 3,
           "providers": [
             "kimi-for-coding",
             "moonshotai",

@@ -9,8 +9,8 @@
  * When nothing declared survives, the child fails closed with a typed
  * `model_unavailable` error before `session.create`.
  *
- * The 9 categories below are the real ones from the maintainer's
- * `/home/gabodev/.omo/omo.jsonc` at HEAD `1eda77bc86`.
+ * The 9 categories below mirror a representative operator `omo.jsonc`
+ * category.models layout (fixture data only; no host path).
  */
 import { expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"

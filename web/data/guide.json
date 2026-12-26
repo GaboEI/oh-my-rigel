@@ -117,6 +117,12 @@
       "uso": "Úsala ante cuelgues, fallos silenciosos, respuestas erróneas, fugas de memoria o ingeniería inversa."
     },
     {
+      "id": "eval-integrity",
+      "provenance": "omo",
+      "funcion": "Audita si una evaluación, métrica, A/B o juicio LLM puede sustentar su reivindicación con evidencia independiente.",
+      "uso": "Úsala cuando la pregunta sea si la medición o la comparación es confiable; no para implementar el estudio ni revisar código."
+    },
+    {
       "id": "frontend",
       "provenance": "omo",
       "funcion": "Construye, estiliza y pule interfaces y experiencia web.",

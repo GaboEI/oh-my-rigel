@@ -567,7 +567,7 @@ describe("#given the guide source #when checked against the real product surface
     // given / when / then
     const omo = skillIds("packages/shared-skills/skills")
     const beta = skillIds("profiles/gabo/skills")
-    expect(omo.length).toBe(18)
+    expect(omo.length).toBe(19)
     expect(beta.length).toBe(14)
     expect(guideDoc.skills.filter((s) => s.provenance === "omo").map((s) => s.id).sort()).toEqual(omo.sort())
     expect(guideDoc.skills.filter((s) => s.provenance === "beta").map((s) => s.id).sort()).toEqual(beta.sort())
