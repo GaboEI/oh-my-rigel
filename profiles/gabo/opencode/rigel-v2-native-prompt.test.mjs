@@ -1181,6 +1181,28 @@ test("context hook never injects the update notice into a delegated child sessio
   expect(event.system.some((part) => part?.text?.includes("<rigel-native-update-notice>"))).toBe(false)
 })
 
+test("context hook injects no update notice when the notice is empty under product defaults", async () => {
+  // given: C2 neutralized checker always returns an empty notice
+  const hook = createNativeContextHook({
+    getDelegationRoster: async () => [{ name: "explore", mode: "subagent" }],
+    getUpdateNotice: () => "",
+  })
+  const event = {
+    sessionID: "ses_root_empty_notice",
+    agent: "Sisyphus - ultraworker",
+    model: { providerID: "openai", modelID: "gpt-6" },
+    system: [{ type: "text", text: "base" }],
+    messages: [{ role: "user", content: "hello" }],
+    options: {},
+  }
+
+  // when
+  await hook(event)
+
+  // then
+  expect(event.system.some((part) => typeof part?.text === "string" && part.text.includes("<rigel-native-update-notice>"))).toBe(false)
+})
+
 test("context hook injects the refusal rule once per frame for root, child, and repeated invocation", async () => {
   // given
   const makeHook = (isRootSession) => createNativeContextHook({

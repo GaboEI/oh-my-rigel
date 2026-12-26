@@ -52,12 +52,13 @@ function captureIo(overrides = {}) {
 
 describe("#given the version command", () => {
   test("#when run #then it prints the product version and --json emits an object", async () => {
+    const rootVersion = JSON.parse(readFileSync(new URL("../../../../package.json", import.meta.url), "utf8")).version
     const io = captureIo()
     expect(await versionCommand.run([], io)).toBe(0)
-    expect(io.text()).toMatch(/oh-my-rigel v\d+\.\d+\.\d+/)
+    expect(io.text()).toBe(`oh-my-rigel v${rootVersion}\n`)
     const jsonIo = captureIo()
     await versionCommand.run(["--json"], jsonIo)
-    expect(JSON.parse(jsonIo.text())).toMatchObject({ name: "oh-my-rigel" })
+    expect(JSON.parse(jsonIo.text())).toEqual({ name: "oh-my-rigel", version: rootVersion })
   })
 })
 

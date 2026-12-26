@@ -38,6 +38,30 @@ function createFetchSpy(response) {
   return { fetchImpl, calls }
 }
 
+describe("product defaults", () => {
+  test("#given default construction without a registry URL #when refreshed #then zero fetches happen and the notice stays empty", async () => {
+    // given: the native runtime default wiring supplies no registryUrl/packageName
+    const receipts = []
+    const { fetchImpl, calls } = createFetchSpy(okResponse({ latest: "9.9.9" }))
+    const checker = createNativeUpdateChecker({
+      state: createRecordingState({}),
+      fetchImpl,
+      packageName: undefined,
+      currentVersion: "1.0.0-beta.0",
+      now: () => 1000,
+      onReceipt: (event) => receipts.push(event),
+    })
+
+    // when
+    await checker.refresh()
+
+    // then
+    expect(calls).toHaveLength(0)
+    expect(checker.getNotice()).toBe("")
+    expect(receipts).toEqual([{ outcome: "skipped" }])
+  })
+})
+
 describe("successful checks", () => {
   test("#given a strictly newer registry version #when refreshed #then a notice is produced and cached", async () => {
     // given
