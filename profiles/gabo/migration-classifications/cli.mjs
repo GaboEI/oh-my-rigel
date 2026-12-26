@@ -116,8 +116,8 @@ export default {
     classification: "Migrar",
     status: "Migrado",
     rationale:
-      "La deteccion de version local frente a la publicada se porta al CLI nativo: `profiles/gabo/cli/commands/get-local-version.mjs` reutiliza exactamente el registro/paquete que el propio fork sigue para su update-check (`oh-my-openagent` por defecto, override `RIGEL_UPDATE_PACKAGE`/`RIGEL_UPDATE_REGISTRY_URL`), resuelve el canal con el primitivo portado (`extractChannel`) y reporta `{currentVersion, latestVersion, isUpToDate, channel, status}` con el mismo `--json`. Un fallo de red degrada a `status: error` con exit 1, nunca lanza.",
-    futureEvidence: "`profiles/gabo/cli/commands/get-local-version.mjs`; `profiles/gabo/cli/commands/get-local-version.test.mjs`; `rigel-v2-native-update-core.mjs` (mismos primitivos)",
+      "CLI de laboratorio: `profiles/gabo/cli/commands/get-local-version.mjs` reporta solo la version de producto del `package.json` del checkout (`currentVersion`, `channel`, `status: current|unknown`). P01/C2: cero fetch, sin paquete padre, sin `--registry` efectivo, sin `latestVersion`/`isUpToDate`/`outdated`. No responde al install ID CalVer ni a `v2-mirror`. Actualizacion real = `rigel-update`. El launcher instalado `bin/rigel-v2` de lifecycle no expone este subcomando (solo install/upgrade/...).",
+    futureEvidence: "`profiles/gabo/cli/commands/get-local-version.mjs`; `profiles/gabo/cli/commands/get-local-version.test.mjs`",
   },
   install: {
     classification: "Migrar",

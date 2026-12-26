@@ -146,11 +146,28 @@ let glvPayload = null
 try { glvPayload = JSON.parse(glv.stdout) } catch {}
 check(
   "getLocalVersion.jsonShape",
-  [0, 1].includes(glv.status) && glvPayload !== null && typeof glvPayload.status === "string" && "currentVersion" in glvPayload && "channel" in glvPayload,
+  glv.status === 0
+    && glvPayload !== null
+    && glvPayload.status === "current"
+    && typeof glvPayload.currentVersion === "string"
+    && typeof glvPayload.channel === "string"
+    && !("latestVersion" in glvPayload)
+    && !("isUpToDate" in glvPayload),
   glv.stdout.slice(0, 140) || `exit ${glv.status}`,
 )
-const glvDown = cli(["get-local-version", "--registry", "http://127.0.0.1:9", "--json"])
-check("getLocalVersion.unreachableDegrades", glvDown.status === 1, `exit ${glvDown.status}`)
+// Inherited --registry flag is inert under P01/C2 current-only semantics.
+const glvRegistry = cli(["get-local-version", "--registry", "http://127.0.0.1:9", "--json"])
+let glvRegistryPayload = null
+try { glvRegistryPayload = JSON.parse(glvRegistry.stdout) } catch {}
+check(
+  "getLocalVersion.registryFlagInert",
+  glvRegistry.status === 0
+    && glvRegistryPayload !== null
+    && glvRegistryPayload.status === "current"
+    && !("latestVersion" in glvRegistryPayload)
+    && !("isUpToDate" in glvRegistryPayload),
+  glvRegistry.stdout.slice(0, 140) || `exit ${glvRegistry.status}`,
+)
 
 const doctor = cli(["doctor", "--json"])
 let doctorPayload = null

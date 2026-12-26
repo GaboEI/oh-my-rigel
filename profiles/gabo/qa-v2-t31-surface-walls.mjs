@@ -1,26 +1,18 @@
 #!/usr/bin/env node
 /**
- * T31 live experiment (lab-only): prove the two surface walls on the real V2
- * laboratory (`opencode-v2-lab.service`, port 4097).
+ * T31 live experiment (lab-only): prove surface walls on the real V2 laboratory
+ * (`opencode-v2-lab.service`, port 4097).
  *
- * (a) auto-update-checker effect: the runtime queries a simulated npm registry
- *     at startup and injects a notice into the provider request's system text
- *     when a newer version is published. It never installs anything.
- *       - POSITIVE: a registry serving v2.0.0 while the runtime reports v1.0.0
- *         produces the notice in the captured provider body; the registry is hit
- *         exactly once across several sessions (at most one check per day).
- *       - EQUAL: a registry serving the running version produces no notice.
- *       - NETWORK FAILURE: an unreachable registry produces no notice and a
- *         durable receipt whose outcome is `failed`.
- * (b) tool-definition effect: the captured tool schema carries `todowrite` with
- *     the exact V1 TODOWRITE_DESCRIPTION, and no host tool is mutated (no other
- *     tool carries that description).
+ * (a) update-checker neutralization (C2/P01/P05): native wiring never queries a
+ *     registry (RIGEL_UPDATE_PACKAGE / RIGEL_UPDATE_REGISTRY_URL ignored). Prove:
+ *       - zero hits on a simulated registry even when env points at it
+ *       - no `<rigel-native-update-notice>` in captured provider system text
+ *       - durable receipt outcome `skipped` (not updateAvailable/failed-from-fetch)
+ * (b) tool-definition effect: captured tool schema carries `todowrite` with the
+ *     exact V1 TODOWRITE_DESCRIPTION; no host tool is mutated.
  *
- * Isolation: addresses only 127.0.0.1 (its own loopback ports and lab 4097). The
- * refresh stops/starts ONLY opencode-v2-lab.service via
- * apply-v2-runtime-service.sh. V1 is read-only and its config hash plus root
- * file counts are compared before and after. No Docker, no direct opencode
- * launch. When the lab is unreachable it declares SKIP with the reason.
+ * Isolation: 127.0.0.1 only; refresh stops/starts ONLY opencode-v2-lab.service.
+ * V1 read-only hash/counts before/after. Lab unreachable → SKIP.
  *
  * Usage: node profiles/gabo/qa-v2-t31-surface-walls.mjs
  */
@@ -266,10 +258,10 @@ async function main() {
   let provider
   let registry
   let phaseBodies = []
-  // Each run uses fresh storage keys so the daily cache does not starve a
-  // second run on the same day; the cache itself is proven by registryHits===1.
+  // Fresh storage key per run (QA seam only; does not enable network checks).
   const runStamp = `${Date.now()}`
   const runPhase = async ({ key, current, registryUrl, label, sessionCount }) => {
+    // Env still sets parent-style vars to prove they cannot re-enable queries.
     setLabEnv({
       RIGEL_UPDATE_REGISTRY_URL: registryUrl,
       RIGEL_UPDATE_PACKAGE: PACKAGE_NAME,
@@ -281,8 +273,6 @@ async function main() {
     if (refresh.status !== 0) throw new Error(`lab refresh (${label}) failed with status ${refresh.status}`)
     await waitReady()
     const before = provider.bodies.length
-    // Warm-up: V2 loads a local plugin lazily on the first turn, so the plugin's
-    // update check starts here rather than on the measured request.
     const warm = await newSession()
     createdSessions.push(warm)
     await prompt(warm, `T31 warm ${label}`)
@@ -301,14 +291,27 @@ async function main() {
     provider = await startProvider()
     fs.writeFileSync(labConfig, addProviderToLabConfig(originalConfig), { mode: 0o600 })
 
-    // --- POSITIVE + daily cache: registry newer than the running version ---
+    // --- Neutralized checker: env points at a live registry, runtime must not hit it ---
     registry = await startRegistry(() => "2.0.0")
-    const positive = await runPhase({ key: `t31-pos-${runStamp}`, current: "1.0.0", registryUrl: registry.url, label: "positive", sessionCount: 2 })
-    const positiveSystems = positive.bodies.map(systemText)
-    expect("notice.present", positiveSystems.some((text) => text.includes(NOTICE_MARKER)), "no captured root body carried the notice marker")
-    expect("notice.mentionsLatest", positiveSystems.some((text) => text.includes("2.0.0")), "notice did not mention the published version")
-    expect("registry.singleCheck", registry.hits() === 1, `registry hit ${registry.hits()} times; expected exactly one check per day`)
-    details.positive = { registryHits: registry.hits(), bodies: positive.bodies.length }
+    const neutral = await runPhase({
+      key: `t31-neutral-${runStamp}`,
+      current: "1.0.0",
+      registryUrl: registry.url,
+      label: "neutralized",
+      sessionCount: 2,
+    })
+    const neutralSystems = neutral.bodies.map(systemText)
+    expect("notice.absent", !neutralSystems.some((text) => text.includes(NOTICE_MARKER)), "update notice still injected after P05 neutralization")
+    expect("registry.zeroHits", registry.hits() === 0, `registry hit ${registry.hits()} times; expected zero after neutralization`)
+    // refresh() is fire-and-forget; wait briefly for the durable skipped receipt.
+    let receipt = readReceipt()
+    const receiptDeadline = Date.now() + 5000
+    while ((!receipt || receipt.outcome !== "skipped") && Date.now() < receiptDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      receipt = readReceipt()
+    }
+    expect("receipt.skipped", receipt?.outcome === "skipped", `receipt outcome was ${JSON.stringify(receipt?.outcome)}`)
+    details.neutralized = { registryHits: registry.hits(), bodies: neutral.bodies.length, receiptOutcome: receipt?.outcome ?? null }
 
     // --- Identity: the manifest materializes the bundled build version ---
     const materializedVersion = readLabManifest()?.metadata?.global?.bundledVersion
@@ -317,7 +320,7 @@ async function main() {
     details.manifest = { bundledVersion: materializedVersion ?? null, rootVersion }
 
     // --- Tool-definition effect observed on the same captured bodies ---
-    const withTools = positive.bodies.find((body) => toolDescriptions(body).size > 0)
+    const withTools = neutral.bodies.find((body) => toolDescriptions(body).size > 0)
     const tools = withTools ? toolDescriptions(withTools) : new Map()
     const todoDescription = tools.get("todowrite")
     expect("tool.todowritePresent", typeof todoDescription === "string", "todowrite missing from the captured tool schema")
@@ -327,27 +330,10 @@ async function main() {
     details.tools = { count: tools.size, distinctOverride: todoDescription === TODOWRITE_DESCRIPTION, leaked: leaked.map(([name]) => name) }
 
     if (registry?.close) await registry.close()
-
-    // --- EQUAL: registry serves the running version ---
-    registry = await startRegistry(() => "1.0.0")
-    await runPhase({ key: `t31-eq-${runStamp}`, current: "1.0.0", registryUrl: registry.url, label: "equal", sessionCount: 1 })
-    const equalSystems = phaseBodies.map(systemText)
-    expect("equal.noNotice", !equalSystems.some((text) => text.includes(NOTICE_MARKER)), "an equal version produced a notice")
-    expect("equal.registryHit", registry.hits() >= 1, "the equal-version scenario never reached the registry")
-    details.equal = { registryHits: registry.hits(), bodies: phaseBodies.length }
-    if (registry?.close) await registry.close()
     registry = undefined
 
-    // --- NETWORK FAILURE: registry unreachable ---
-    const failurePhase = await runPhase({ key: `t31-fail-${runStamp}`, current: "1.0.0", registryUrl: `http://127.0.0.1:${closedPort}/-/package/${PACKAGE_NAME}/dist-tags`, label: "network-failure", sessionCount: 1 })
-    const failureSystems = phaseBodies.map(systemText)
-    expect("failure.noNotice", !failureSystems.some((text) => text.includes(NOTICE_MARKER)), "a failed registry produced a notice")
-    const receipt = readReceipt()
-    expect("failure.receipt", receipt?.outcome === "failed", `receipt outcome was ${JSON.stringify(receipt?.outcome)}`)
-    // Non-blocking: the measured turn still reached the provider while the
-    // registry was unreachable, so the check never gated the session.
-    expect("failure.nonBlocking", failurePhase.bodies.length > 0, "the session never reached the provider with the registry unreachable")
-    details.failure = { bodies: failurePhase.bodies.length, idles: failurePhase.idles, receiptOutcome: receipt?.outcome ?? null }
+    // Non-blocking: sessions still reached the provider with checker neutralized.
+    expect("session.nonBlocking", neutral.bodies.length > 0, "the session never reached the provider")
   } finally {
     if (provider?.close) await provider.close().catch(() => {})
     if (registry?.close) await registry.close().catch(() => {})
@@ -377,7 +363,7 @@ async function main() {
     console.error(`Rigel V2 T31 surface-walls live QA FAILED: ${failures.join(", ")}`)
     process.exit(1)
   }
-  console.log("Rigel V2 T31 surface-walls live QA PASS (update notice via simulated registry, daily cache, network failure receipt, observable tool definition; V1 intact)")
+  console.log("Rigel V2 T31 surface-walls live QA PASS (update-checker neutralized: zero registry hits, empty notice; tool definition wall; V1 intact)")
 }
 
 await main()

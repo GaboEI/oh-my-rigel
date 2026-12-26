@@ -1620,13 +1620,11 @@ export default {
         ? context.session.context({ sessionID })
         : Promise.resolve([])),
     })
-    // The auto-update-checker effect. V1 checked the published plugin's npm
-    // dist-tags once per startup and toasted a newer version. The native runtime
-    // fetches the same registry at most once per day, caches the result in
-    // `ctx.storage` and injects a system notice through the `context` hook. It is
-    // started here but never awaited (non-blocking), never installs anything, and
-    // degrades to silence with an observable log plus a durable receipt when the
-    // network fails or no version is resolvable.
+    // Inherited V1 auto-update-checker modules remain for Bloque 02 deletion
+    // eval, but C2/P01/P05 wiring never supplies registryUrl/packageName (env
+    // cannot re-enable parent npm). refresh() always skips without fetch;
+    // getNotice() stays empty; no system-prompt OmO notice. Non-blocking start;
+    // never installs. Receipt may record outcome "skipped".
     const updateState = createNativeUpdateState({
       storage: context?.storage,
       // QA seam only: a distinct storage key per scenario lets the live lab
@@ -1634,12 +1632,17 @@ export default {
       key: process.env.RIGEL_UPDATE_STATE_KEY || "status",
       onError: (error) => console.error(`[oh-my-rigel] update-check storage: ${error instanceof Error ? error.message : String(error)}`),
     })
+    // C2/P01/P05: parent OmO version queries are neutralized. The checker
+    // modules remain for Bloque 02 deletion eval, but the native wiring never
+    // supplies a registry URL or package name (including via RIGEL_UPDATE_PACKAGE /
+    // RIGEL_UPDATE_REGISTRY_URL). refresh() always skips without fetch; getNotice()
+    // stays empty. Rigel updates only via own repo / rigel-update.
+    // RIGEL_UPDATE_STATE_KEY remains a QA storage-key seam only.
     const updateChecker = createNativeUpdateChecker({
       state: updateState,
       fetchImpl: typeof fetch === "function" ? fetch : undefined,
-      registryUrl: process.env.RIGEL_UPDATE_REGISTRY_URL
-        || `https://registry.npmjs.org/-/package/${process.env.RIGEL_UPDATE_PACKAGE || "oh-my-openagent"}/dist-tags`,
-      packageName: process.env.RIGEL_UPDATE_PACKAGE || "oh-my-openagent",
+      registryUrl: undefined,
+      packageName: undefined,
       currentVersion: process.env.RIGEL_UPDATE_CURRENT_VERSION || readNativeBundledVersion(manifest),
       onReceipt: (event) => writeStateReceipt("update-check.json", event),
       logger: (message) => console.error(`[oh-my-rigel] ${message}`),

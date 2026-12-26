@@ -221,7 +221,7 @@ export const OPENCODE_SETTINGS = Object.freeze([
     kind: "toggle",
     validation: { type: "boolean" },
     evidence: [`${NATIVE}:1074`],
-    note: "The V2 update checker reads RIGEL_UPDATE_* environment variables and never this key.",
+    note: "Inert. Native V2 does not auto-update and does not query parent npm; Rigel updates via own repo/rigel-update. This key is never read.",
   },
   {
     key: "[opencode].skills",

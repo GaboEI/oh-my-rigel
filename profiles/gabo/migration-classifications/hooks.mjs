@@ -43,9 +43,9 @@ export default {
     classification: "Adaptar",
     status: "Migrado",
     rationale:
-      "Efecto V1 portado: aviso no bloqueante de una version publicada mas nueva, consultando el registry npm al arranque con cache durable en `ctx.storage` y como maximo un chequeo por dia (el intento se registra, asi un fallo no re-chequea en bucle). El paquete y el registry son los de V1 (`oh-my-openagent` dist-tags) y la version actual es la del build empaquetado materializada en el manifiesto; el runtime nunca instala. El aviso llega al body del proveedor por `event.system` (patron del roster, con marcador propio e idempotente, solo en sesion raiz). Fallo de red o version irresoluble degradan a silencio funcional con log y recibo durable (`update-check.json`). Adaptado de `hooks/auto-update-checker/{hook,checker,version-channel,constants}.ts`.",
+      "Puerto V1 del efecto auto-update-checker neutralizado en baseline C2/P01/P05: los modulos `rigel-v2-native-update-{core,state,checker}.mjs` permanecen (evaluacion de eliminacion en Bloque 02), pero el wiring nativo fuerza `registryUrl`/`packageName` undefined (sin default padre y sin reactivacion por `RIGEL_UPDATE_PACKAGE`/`RIGEL_UPDATE_REGISTRY_URL`). `refresh()` siempre skip sin fetch; `getNotice()` vacio. Solo `RIGEL_UPDATE_STATE_KEY` queda como seam de storage QA. Actualizacion real = repo propio / `rigel-update` + `v2-mirror`. Adaptado de `hooks/auto-update-checker/{hook,checker,version-channel,constants}.ts`.",
     futureEvidence:
-      "`rigel-v2-native-update-core.mjs`; `rigel-v2-native-update-state.mjs`; `rigel-v2-native-update-checker.mjs`; `rigel-v2-native-update-checker.test.mjs`; `rigel-v2-native-prompt.mjs`; `qa-v2-t31-surface-walls.mjs`; `.omo/evidence/20261008-t31-surface-walls/`",
+      "`rigel-v2-native.mjs` (registry forzado ausente); `rigel-v2-native-update-checker.mjs`; `rigel-v2-native-update-checker.test.mjs`; `rigel-v2-native-prompt.test.mjs`; decision C1-C3/P05",
   },
   "category-skill-reminder": {
     classification: "Migrar",
