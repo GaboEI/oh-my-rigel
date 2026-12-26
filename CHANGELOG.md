@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-beta.0] - 2026-12-26
+
+First public Rigel product baseline on the dual version series (SemVer product + CalVer install ID).
+
+### Changed
+- Product version stamped to **`1.0.0-beta.0`** across package manifests, seal, and generated consumers (package **name** remains `oh-my-opencode` until Identidad / Bloque 03).
+- Native update checker no longer queries the parent `oh-my-openagent` registry; notices stay empty. Rigel updates via own repository / `rigel-update` + `v2-mirror`.
+- CLI `get-local-version` is current-only (no remote comparison).
+
+### Notes
+- Install lifecycle CalVer (`2.YYYYMMDD.N`) is unchanged.
+- Distribution: git branches `v2-mirror` (dev) and `stable` (public tip), tag `v1.0.0-beta.0`.
+
 **New tasks no longer queue forever behind a delegated task that lost its connection to the host.** Such a task used to stay suspended with its lane taken until the session restarted; now it reconnects, or ends within a bounded time and frees the lane. This release runs on the senpi 2026.10.1-3 engine.
 
 ### Fixed
