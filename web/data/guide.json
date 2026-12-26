@@ -312,7 +312,7 @@
       "surface": "rigel-v2",
       "name": "install",
       "queHace": "Instala o refresca la superficie Rigel V2 para una plataforma.",
-      "queToca": "Con --platform opencode solo refresca el runtime dentro del laboratorio aislado (opencode-v2-lab); rechaza mover la instalación fuera de él. No es la ruta pública: esa es script/agent/setup.sh más rigel-v2-user-install.mjs install --version 1. Las plataformas codex y native delegan en sus instaladores. Las actualizaciones de Rigel se hacen desde el repositorio propio con rigel-update."
+      "queToca": "Con --platform opencode solo refresca el runtime dentro del laboratorio aislado (opencode-v2-lab); rechaza mover la instalación fuera de él. No es la ruta pública: esa es script/agent/setup.sh más rigel-v2-user-install.mjs install --version 1. Las plataformas codex y native delegan en sus instaladores. Las actualizaciones públicas se hacen sincronizando el checkout de la rama stable y el instalador de ciclo de vida (upgrade/rollback/uninstall)."
     },
     {
       "id": "rigel-v2:uninstall",

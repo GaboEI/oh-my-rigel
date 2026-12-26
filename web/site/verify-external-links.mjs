@@ -2,7 +2,7 @@
 // links are approved, https and present in the build. This separate probe proves they actually
 // answer, recording status, final URL (redirects) and the run date. The build never depends on it.
 const URLS = [
-  "https://github.com/GaboEI/oh-my-rigel/tree/v2-mirror",
+  "https://github.com/GaboEI/oh-my-rigel/tree/stable",
   "https://github.com/GaboEI/oh-my-rigel/issues",
 ]
 

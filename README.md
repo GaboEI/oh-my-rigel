@@ -32,16 +32,18 @@ Rigel installs from source for OpenCode V2; there is no public one-line installe
 
 Prerequisites: OpenCode V2, a POSIX shell, Git, Bun, and Node.js, with no other OpenCode installation running in parallel (see [Compatibility](#compatibility)).
 
+**Public installs use the validated distribution channel `stable`** (may ship product betas). Do **not** use `v2-mirror` for end-user install or update; that branch is maintainer development/integration only.
+
 Prepare the source checkout the guide describes:
 
 ```bash
-git clone --branch v2-mirror --single-branch https://github.com/GaboEI/oh-my-rigel.git
+git clone --branch stable --single-branch https://github.com/GaboEI/oh-my-rigel.git
 cd oh-my-rigel
 script/agent/setup.sh
 node profiles/gabo/validate-profile.mjs
 ```
 
-Then continue with the remaining install steps in [OH-MY-RIGEL.md](OH-MY-RIGEL.md#install-and-run-the-v2-preview).
+Alternatively pin a published release tag (for example `v1.0.0-beta.0`). Then continue with the remaining install steps in [OH-MY-RIGEL.md](OH-MY-RIGEL.md#install-and-run-the-v2-preview).
 
 ## Contribute
 

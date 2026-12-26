@@ -856,8 +856,8 @@
       "nombre": "Version and update",
       "que_es": "Reports the local Rigel V2 version without checking remote publications.",
       "modo_de_activacion": "Terminal",
-      "como_se_usa": "Terminal: `rigel-v2 version` prints the product version and, in the laboratory, `rigel-v2 get-local-version` reports only the local version; it never queries the parent registry. Rigel updates come from its own repository with `rigel-update`.",
-      "cuando_sirve": "Before reporting a problem, you confirm your local version; Rigel updates come from its own repository with `rigel-update`.",
+      "como_se_usa": "Terminal: `rigel-v2 version` prints the product version and, in the laboratory, `rigel-v2 get-local-version` reports only the local version; it never queries the parent registry. Public updates sync the `stable` checkout and use the lifecycle installer.",
+      "cuando_sirve": "Before reporting a problem, you confirm your local version; public updates follow the `stable` channel and the lifecycle installer.",
       "requisitos": "The catalogue declares no external requirement for this function; it activates automatically, via a setting, keyword, command or panel (see modo_de_activacion).",
       "valores_por_defecto": "The catalogue declares no defaults other than the function state (recorded in `estado`)."
     },
@@ -865,7 +865,7 @@
       "nombre": "Installation and uninstallation",
       "que_es": "Installs, updates, reverts, and uninstalls Rigel V2 from its own repository.",
       "modo_de_activacion": "Terminal",
-      "como_se_usa": "Terminal: Rigel installation starts from its own repository with `script/agent/setup.sh` and `node profiles/gabo/rigel-v2-user-install.mjs install --version 1`; updates, rollbacks and uninstallation use `rigel-update` and the same lifecycle installer.",
+      "como_se_usa": "Terminal: public installation clones the `stable` branch, runs `script/agent/setup.sh` and `node profiles/gabo/rigel-v2-user-install.mjs install --version 1`; public updates sync `stable` and use `upgrade`/`rollback`/`uninstall` on the same lifecycle installer.",
       "cuando_sirve": "You get a new computer or update Rigel: you start from the repository and the product is installed; if you change your mind, it is removed cleanly.",
       "requisitos": "The catalogue declares no external requirement for this function; it activates automatically, via a setting, keyword, command or panel (see modo_de_activacion).",
       "valores_por_defecto": "The catalogue declares no defaults other than the function state (recorded in `estado`)."
@@ -973,8 +973,8 @@
       "nombre": "New-version notice",
       "que_es": "Checked whether a newer version existed; in Rigel V2 it is neutralized and never queries the parent registry.",
       "modo_de_activacion": "Automatic",
-      "como_se_usa": "Automatic: in Rigel V2 no remote parent registry is queried and no update notice is shown by default. Rigel is updated from its own repository with `rigel-update`.",
-      "cuando_sirve": "You found out there was a new version without visiting anything; in Rigel V2 that parent notice was removed and updates are handled with `rigel-update`.",
+      "como_se_usa": "Automatic: in Rigel V2 no remote parent registry is queried and no update notice is shown by default. Public updates sync the `stable` checkout and use the lifecycle installer.",
+      "cuando_sirve": "You found out there was a new version without visiting anything; in Rigel V2 that parent notice was removed and public updates follow the `stable` channel.",
       "requisitos": "The catalogue declares no external requirement for this function; it activates automatically, via a setting, keyword, command or panel (see modo_de_activacion).",
       "valores_por_defecto": "In Rigel V2 it only reports the local version by default: it does not query the parent registry or show a notice."
     },

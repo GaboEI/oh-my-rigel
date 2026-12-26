@@ -15,6 +15,8 @@ const FORBIDDEN_VISIBLE = [
   { label: "phase tag", re: /\bW[0-9]\b/ },
   { label: "migration state", re: /migrada|adaptada|reescrita|sustituida|excluida|no_migrada|migrated|adapted|rewritten|replaced|excluded/i },
   { label: "raw state enum", re: /\bactivada\b|\bdesactivada\b|\bcondicionada\b/ },
+  // Maintainer-only local helper; public pages must not present it as the update path.
+  { label: "maintainer-only updater", re: /rigel-update/i },
 ]
 
 async function listFiles(dir) {
@@ -135,8 +137,8 @@ for (const lang of ["es", "en"]) {
   const rel = `${lang}/agentes-y-modelos/guia-modelos/index.html`
   const guide = await readFile(join(outPath, rel), "utf8")
   const items = (guide.match(/class="guide-item"/g) || []).length
-  assert(items === 75, `${rel} expected 75 guide items, found ${items}`)
-  for (const [prefix, count] of [["agente-", 12], ["skill-", 32], ["cmd-", 31]]) {
+  assert(items === 76, `${rel} expected 76 guide items, found ${items}`)
+  for (const [prefix, count] of [["agente-", 12], ["skill-", 33], ["cmd-", 31]]) {
     const ids = [...guide.matchAll(new RegExp(`<details class="guide-item" id="${prefix}([^"]+)"`, "g"))].map((m) => m[1])
     assert(ids.length === count && new Set(ids).size === count, `${rel} ${prefix} ids must be ${count} unique, found ${ids.length}`)
   }
@@ -250,7 +252,7 @@ for (const rel of ["index.html", "es/index.html", "en/index.html"]) {
   assert(home.includes(`data-copy="${AGENT_PROMPT}"`), `${rel} agent prompt is not the canonical byte-identical prompt`)
   for (const cmd of [
     "curl -fsSL https://opencode.ai/v2/install | bash",
-    "git clone --branch v2-mirror --single-branch https://github.com/GaboEI/oh-my-rigel.git",
+    "git clone --branch stable --single-branch https://github.com/GaboEI/oh-my-rigel.git",
     "script/agent/setup.sh",
     "node profiles/gabo/validate-profile.mjs",
     "node profiles/gabo/rigel-v2-user-install.mjs install --version 1",
@@ -313,7 +315,7 @@ for (const file of htmlFiles) {
   assert(!html.includes("area-index"), `${route} must not render an inventory grid`)
   if (route !== "/404.html") {
     assert(/<a class="github-link"[^>]*aria-label="[^"]+"/.test(html), `${route} missing accessible GitHub link`)
-    assert(html.includes('href="https://github.com/GaboEI/oh-my-rigel/tree/v2-mirror"'), `${route} GitHub link must target v2-mirror`)
+    assert(html.includes('href="https://github.com/GaboEI/oh-my-rigel/tree/stable"'), `${route} GitHub link must target stable`)
     assert(html.includes('aria-label="Español"') && html.includes('aria-label="English"'), `${route} language selector must expose ES/EN with accessible names`)
     // Language picker: one compact control showing the active language, opening an overlay menu
     // (never pushing the page) with both languages; the header GitHub link is icon-only.
@@ -508,7 +510,7 @@ const EXTERNAL_ORIGIN_ALLOWLIST = new Set([
   "opencode.ai", // the host product's official V2 documentation
 ])
 const REQUIRED_EXTERNAL_URLS = [
-  "https://github.com/GaboEI/oh-my-rigel/tree/v2-mirror",
+  "https://github.com/GaboEI/oh-my-rigel/tree/stable",
   "https://github.com/GaboEI/oh-my-rigel/issues",
 ]
 const seenExternal = new Set()

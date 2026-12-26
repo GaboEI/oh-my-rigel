@@ -4,7 +4,7 @@ const LANGS = ["es", "en"]
 
 const STAR_SVG = `<svg class="star" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><polygon fill="currentColor" points="32.00,6.50 33.76,25.25 40.49,21.02 36.25,27.74 55.00,29.50 36.25,31.26 40.49,37.98 33.76,33.75 32.00,52.50 30.24,33.75 23.51,37.98 27.75,31.26 9.00,29.50 27.75,27.74 23.51,21.02 30.24,25.25"/><circle fill="currentColor" cx="14.61" cy="46.89" r="3.5"/></svg>`
 
-export const GITHUB_URL = "https://github.com/GaboEI/oh-my-rigel/tree/v2-mirror"
+export const GITHUB_URL = "https://github.com/GaboEI/oh-my-rigel/tree/stable"
 export const GITHUB_ISSUES_URL = "https://github.com/GaboEI/oh-my-rigel/issues"
 const GITHUB_SVG = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>`
 
@@ -64,7 +64,7 @@ Scope note:
   Keep that extra layer distinct from the confirmed OmO set.
 
 Installation requirements:
-1. Use the v2-mirror branch of https://github.com/GaboEI/oh-my-rigel.
+1. Use the stable branch of https://github.com/GaboEI/oh-my-rigel (public distribution channel; may include product betas). Do not use v2-mirror for end-user installs.
 2. From the checkout root, run script/agent/setup.sh to verify tools, install
    dependencies, and build.
 3. From the checkout root, run node profiles/gabo/validate-profile.mjs.
@@ -186,7 +186,7 @@ const UI = {
     modelsGuideLink: "Ver guía de modelos, skills y comandos",
     relationshipBody: "Oh My OpenCode (OmO) es el proyecto padre. Oh My Rigel (OMR) es un fork comunitario que migra las funciones de OmO al runtime de OpenCode V2. OpenCode es el programa anfitrión y se mantiene aparte de OMR. La instalación añade además una capa extra en beta, separada en su propio perfil, que se pulirá más adelante. OMR conserva la atribución al proyecto padre.",
     attribution: "Atribución al proyecto padre: Oh My OpenCode.",
-    githubLabel: "Repositorio en GitHub (rama v2-mirror)",
+    githubLabel: "Repositorio en GitHub (rama stable)",
     copy: "Copiar",
     copied: "Copiado",
     copyError: "Error al copiar",
@@ -209,8 +209,8 @@ const UI = {
     cwdCheckout: "la raíz del checkout (oh-my-rigel)",
     mStep1: "Instala o actualiza OpenCode V2",
     mStep1Text: "Usa el método oficial de instalación de OpenCode V2, confirma que la versión es V2 y cierra todos los procesos de OpenCode antes de continuar.",
-    mStep2: "Clona la rama v2-mirror",
-    mStep2Text: "Clona el repositorio público y entra en el checkout.",
+    mStep2: "Clona la rama stable",
+    mStep2Text: "Clona el canal público validado (stable; puede incluir betas de producto) y entra en el checkout.",
     mStep3: "Prepara el checkout",
     mStep3Text: "Verifica las herramientas, instala dependencias, compila y valida el perfil.",
     mStep4: "Indica tus rutas de OpenCode V2",
@@ -229,7 +229,7 @@ const UI = {
     lifecycleCmdUninstall: "Desinstalación: quita solo el estado de Rigel",
     helpTitle: "Ayuda",
     helpBody: "Si algo falla: comprueba el estado con el comando de ciclo de vida mostrado arriba, revisa la versión y las rutas de OpenCode (el anfitrión) y sigue la guía del repositorio. No compartas claves ni credenciales en ningún informe.",
-    helpIssues: "Incidencias en GitHub (rama v2-mirror)",
+    helpIssues: "Incidencias en GitHub",
     copySetting: "la ruta de configuración",
     settingLabel: "Configuración",
     guideTitle: "Guía de modelos, skills y comandos",
@@ -323,7 +323,7 @@ const UI = {
     modelsGuideLink: "Open the models, skills and commands guide",
     relationshipBody: "Oh My OpenCode (OmO) is the parent project. Oh My Rigel (OMR) is a community fork that migrates the OmO feature set to the OpenCode V2 runtime. OpenCode is the host program and stays separate from OMR. The installation also adds an extra beta layer, kept apart in its own profile, to be polished later. OMR keeps attribution to the parent project.",
     attribution: "Parent-project attribution: Oh My OpenCode.",
-    githubLabel: "Repository on GitHub (v2-mirror branch)",
+    githubLabel: "Repository on GitHub (stable branch)",
     copy: "Copy",
     copied: "Copied",
     copyError: "Copy failed",
@@ -346,8 +346,8 @@ const UI = {
     cwdCheckout: "the checkout root (oh-my-rigel)",
     mStep1: "Install or update OpenCode V2",
     mStep1Text: "Use the official OpenCode V2 installation method, confirm the version is V2, and close every OpenCode process before continuing.",
-    mStep2: "Clone the v2-mirror branch",
-    mStep2Text: "Clone the public repository and enter the checkout.",
+    mStep2: "Clone the stable branch",
+    mStep2Text: "Clone the validated public channel (stable; may include product betas) and enter the checkout.",
     mStep3: "Prepare the checkout",
     mStep3Text: "Verify the tools, install dependencies, build and validate the profile.",
     mStep4: "Provide your OpenCode V2 paths",
@@ -366,7 +366,7 @@ const UI = {
     lifecycleCmdUninstall: "Uninstall: removes only Rigel state",
     helpTitle: "Help",
     helpBody: "If something fails: check the status with the lifecycle command shown above, review the OpenCode (host) version and paths, and follow the repository guide. Never share keys or credentials in any report.",
-    helpIssues: "GitHub issues (v2-mirror branch)",
+    helpIssues: "GitHub issues",
     copySetting: "the configuration path",
     settingLabel: "Configuration",
     guideTitle: "Models, skills and commands guide",
@@ -645,7 +645,7 @@ function copyableBlock(lang, text, context) {
 // Real commands from OH-MY-RIGEL.md ("Install and run the V2 preview"). None is invented;
 // the working directory for each step is shown to the user.
 const MANUAL_SETUP_COMMANDS = ["curl -fsSL https://opencode.ai/v2/install | bash", "opencode --version"]
-const MANUAL_CLONE_COMMANDS = ["git clone --branch v2-mirror --single-branch https://github.com/GaboEI/oh-my-rigel.git", "cd oh-my-rigel"]
+const MANUAL_CLONE_COMMANDS = ["git clone --branch stable --single-branch https://github.com/GaboEI/oh-my-rigel.git", "cd oh-my-rigel"]
 const MANUAL_PREPARE_COMMANDS = ["script/agent/setup.sh", "node profiles/gabo/validate-profile.mjs"]
 const MANUAL_PATHS_COMMANDS = ["export RIGEL_V2_HOME=\"$HOME\"", "export RIGEL_V2_CONFIG=\"/absolute/path/to/the/active-v2/opencode.json\"", "export RIGEL_V2_USER_ROOT=\"${XDG_DATA_HOME:-$HOME/.local/share}/oh-my-rigel\"", "test -f \"$RIGEL_V2_CONFIG\""]
 const MANUAL_INSTALL_COMMANDS = ["node profiles/gabo/rigel-v2-user-install.mjs install --version 1", "opencode"]

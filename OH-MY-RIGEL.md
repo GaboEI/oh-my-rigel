@@ -82,7 +82,7 @@ Safety requirements:
 - Never print, copy, or commit credentials or private configuration.
 
 Installation requirements:
-1. Use the v2-mirror branch of https://github.com/GaboEI/oh-my-rigel.
+1. Use the **stable** branch of https://github.com/GaboEI/oh-my-rigel (public distribution channel; may include product betas). Do not use `v2-mirror` for end-user installs; that branch is maintainer integration only.
 2. Run script/agent/setup.sh to verify tools, install dependencies, and build.
 3. Run node profiles/gabo/validate-profile.mjs.
 4. Set RIGEL_V2_HOME to the confirmed V2 home, RIGEL_V2_CONFIG to the absolute
@@ -138,10 +138,16 @@ side.
 2. Clone the preview branch and prepare the checkout:
 
    ```bash
-   git clone --branch v2-mirror --single-branch https://github.com/GaboEI/oh-my-rigel.git
+   git clone --branch stable --single-branch https://github.com/GaboEI/oh-my-rigel.git
    cd oh-my-rigel
    script/agent/setup.sh
    node profiles/gabo/validate-profile.mjs
+   ```
+
+   To pin a published release instead of the moving `stable` tip:
+
+   ```bash
+   git clone --branch v1.0.0-beta.0 --single-branch https://github.com/GaboEI/oh-my-rigel.git
    ```
 
 3. Identify the JSON configuration used by your OpenCode V2 installation. Set
@@ -189,6 +195,32 @@ side.
    rollback restores the previous version byte for byte; uninstall deregisters
    only Rigel-owned plugin/CLI/skill entries and removes only Rigel-owned state,
    preserving unrelated configuration keys, files and skills.
+
+### Public update (end users on `stable`)
+
+Public installations stay on the **`stable`** branch (validated distribution;
+may include product betas). After a new promotion to `stable` (or when you choose
+a newer release tag):
+
+```bash
+cd oh-my-rigel
+git fetch origin
+git checkout stable
+git pull --ff-only origin stable
+script/agent/setup.sh
+node profiles/gabo/validate-profile.mjs
+# reuse the same RIGEL_V2_* exports as install
+node profiles/gabo/rigel-v2-user-install.mjs upgrade --version <next-install-id>
+```
+
+Use a rising install ID for `--version` (lifecycle CalVer or your documented
+scheme), not the product SemVer string. Rollback and uninstall remain the
+lifecycle commands above.
+
+Do **not** point public updates at `v2-mirror`. That branch is maintainer
+integration only. Maintainer machines keep their existing `rigel-update` helper
+on `v2-mirror`; that helper is not a public product command and is not shipped
+in the repository.
 
 Keep the checkout available because the generated runtime and skill links refer
 to its files. If any step fails, stop and report the command and sanitized error

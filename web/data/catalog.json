@@ -4220,8 +4220,8 @@
       "v2": "migrada",
       "que_es": "Informa la versión local de Rigel V2 sin comprobar publicaciones remotas.",
       "como_se_activa": "Cuando ejecutas la orden correspondiente.",
-      "como_se_usa": "Terminal: `rigel-v2 version` imprime la versión del producto y, en el laboratorio, `rigel-v2 get-local-version` informa solo la versión local; no consulta el registro del padre. La actualización de Rigel se hace desde el repositorio propio con `rigel-update`.",
-      "cuando_sirve": "Antes de reportar un problema, confirmas tu versión local; la actualización de Rigel se hace desde el repositorio propio con `rigel-update`.",
+      "como_se_usa": "Terminal: `rigel-v2 version` imprime la versión del producto y, en el laboratorio, `rigel-v2 get-local-version` informa solo la versión local; no consulta el registro del padre. La actualización pública sincroniza el checkout `stable` y usa el instalador de ciclo de vida.",
+      "cuando_sirve": "Antes de reportar un problema, confirmas tu versión local; la actualización pública sigue el canal `stable` y el instalador de ciclo de vida.",
       "url": "/catalogo/version-y-actualizacion/",
       "modo_de_activacion": "Terminal",
       "requisitos": {
@@ -4269,7 +4269,7 @@
       "v2": "adaptada",
       "que_es": "Instala, actualiza, revierte y desinstala Rigel V2 desde el repositorio propio.",
       "como_se_activa": "Cuando ejecutas las órdenes correspondientes.",
-      "como_se_usa": "Terminal: la instalación de Rigel parte del repositorio propio con `script/agent/setup.sh` y `node profiles/gabo/rigel-v2-user-install.mjs install --version 1`; la actualización, reversión y desinstalación usan `rigel-update` y el mismo instalador de ciclo de vida.",
+      "como_se_usa": "Terminal: la instalación pública clona la rama `stable`, ejecuta `script/agent/setup.sh` y `node profiles/gabo/rigel-v2-user-install.mjs install --version 1`; la actualización pública sincroniza `stable` y usa `upgrade`/`rollback`/`uninstall` del mismo instalador de ciclo de vida.",
       "cuando_sirve": "Estrenas computadora o actualizas Rigel: partes del repositorio propio y el producto queda instalado; si cambias de idea, se retira limpio.",
       "url": "/catalogo/instalacion-y-desinstalacion/",
       "modo_de_activacion": "Terminal",
@@ -4829,8 +4829,8 @@
       "v2": "adaptada",
       "que_es": "Comprobaba si había una versión nueva; en Rigel V2 queda neutralizado y no consulta el registro del padre.",
       "como_se_activa": "Automático; sin consulta remota en Rigel V2.",
-      "como_se_usa": "Automático: en Rigel V2 no se consulta ningún registro remoto del padre ni se muestra aviso de actualización por defecto. La actualización de Rigel se hace desde el repositorio propio con `rigel-update`.",
-      "cuando_sirve": "Te enterabas de que había versión nueva sin visitar nada; en Rigel V2 ese aviso del padre se retiró y la actualización se gestiona con `rigel-update`.",
+      "como_se_usa": "Automático: en Rigel V2 no se consulta ningún registro remoto del padre ni se muestra aviso de actualización por defecto. La actualización pública se hace sincronizando el checkout `stable` y el instalador de ciclo de vida.",
+      "cuando_sirve": "Te enterabas de que había versión nueva sin visitar nada; en Rigel V2 ese aviso del padre se retiró y la actualización pública sigue el canal `stable`.",
       "url": "/catalogo/aviso-de-nueva-version/",
       "modo_de_activacion": "Automático",
       "requisitos": {
@@ -4848,7 +4848,7 @@
       "ejemplos": {
         "procedencia": "derivado",
         "valor": [
-          "Antes de actualizar Rigel, consultas la versión local; la actualización se hace desde el repositorio propio con `rigel-update`."
+          "Antes de actualizar Rigel, consultas la versión local; la actualización pública sincroniza `stable` y el instalador de ciclo de vida."
         ],
         "fuente": "catálogo: columna «Cuándo te sirve»"
       },
